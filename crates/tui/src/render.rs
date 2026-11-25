@@ -1,3 +1,5 @@
+use oma_bible_core::storage::format_date;
+use oma_bible_core::studies::parse_tags;
 use oma_bible_core::theme::{Rgb, ThemeChoice, omarchy_theme_title};
 use oma_bible_core::user_data_dir;
 use ratatui::{
@@ -10,6 +12,7 @@ use ratatui::{
 
 use crate::app::{App, Focus, Screen};
 use crate::bidi;
+use crate::notepad::NotepadFocus;
 
 pub(crate) fn ui(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -141,6 +144,15 @@ fn render_verses(frame: &mut Frame, area: Rect, app: &mut App) {
     let rtl = app
         .translation()
         .is_some_and(|translation| translation.direction().is_rtl());
+    // Verses added to a study get a dot beside the number.
+    let studied: Vec<bool> = app
+        .chapter()
+        .map(|chapter| {
+            (0..chapter.verse_count())
+                .map(|index| !app.studies_for_verse(index).is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     if let Some(chapter) = app.chapter() {
         if chapter.verse_count() == 0 {
@@ -169,39 +181,53 @@ fn render_verses(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 Style::new().fg(color(theme.foreground))
             };
-            let prefix = if show_numbers && rtl {
-                format!(" {:<3}", index + 1)
-            } else if show_numbers {
-                format!("{:>3} ", index + 1)
-            } else {
-                String::new()
+            let number = match (show_numbers, rtl) {
+                (true, true) => format!("{:<3}", index + 1),
+                (true, false) => format!("{:>3}", index + 1),
+                (false, _) => String::new(),
             };
-            let continuation = " ".repeat(prefix.chars().count());
-            let width = (inner.width as usize)
-                .saturating_sub(prefix.chars().count())
-                .max(1);
+            let mark = if studied.get(index).copied().unwrap_or(false) {
+                "•"
+            } else {
+                " "
+            };
+            let mark_style = verse_style.fg(color(theme.accent));
+            // Number, study dot and a space: the gutter before the text.
+            let gutter = number.chars().count() + 2;
+            let continuation = " ".repeat(gutter);
+            let width = (inner.width as usize).saturating_sub(gutter).max(1);
             let wrapped = textwrap::wrap(verse, width);
 
             verse_starts.push(lines.len());
             for (part_index, part) in wrapped.iter().enumerate() {
-                let line_prefix = if part_index == 0 {
-                    prefix.as_str()
+                let gutter_spans = if part_index > 0 {
+                    vec![Span::styled(continuation.clone(), verse_style)]
+                } else if rtl {
+                    vec![
+                        Span::styled(" ", verse_style),
+                        Span::styled(mark, mark_style),
+                        Span::styled(number.clone(), verse_style),
+                    ]
                 } else {
-                    continuation.as_str()
+                    vec![
+                        Span::styled(number.clone(), verse_style),
+                        Span::styled(mark, mark_style),
+                        Span::styled(" ", verse_style),
+                    ]
                 };
                 if rtl {
                     let shown = bidi::visual(part);
                     let pad = " ".repeat(width.saturating_sub(bidi::width(&shown)));
-                    lines.push(Line::from(vec![
+                    let mut spans = vec![
                         Span::raw(pad),
                         Span::styled(shown.into_owned(), verse_style),
-                        Span::styled(line_prefix.to_string(), verse_style),
-                    ]));
+                    ];
+                    spans.extend(gutter_spans);
+                    lines.push(Line::from(spans));
                 } else {
-                    lines.push(Line::from(vec![
-                        Span::styled(line_prefix.to_string(), verse_style),
-                        Span::styled(part.to_string(), verse_style),
-                    ]));
+                    let mut spans = gutter_spans;
+                    spans.push(Span::styled(part.to_string(), verse_style));
+                    lines.push(Line::from(spans));
                 }
             }
 
@@ -253,13 +279,13 @@ fn visible_verse_count(starts: &[usize], scroll: usize, height: usize) -> usize 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = match app.focus {
         Focus::Books => {
-            "Books: j/k · h/l switch pane · Enter: chapters · [/] chapter · m mark · / search · S study · D add · t translations · T theme · , settings · ? help · q quit"
+            "Books: j/k · h/l switch pane · Enter: chapters · [/] chapter · m mark · / search · s studies · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
         }
         Focus::Chapters => {
-            "Chapters: j/k · h/l switch pane · Enter: verses · [/] chapter · m mark · / search · S study · D add · t translations · T theme · , settings · ? help · q quit"
+            "Chapters: j/k · h/l switch pane · Enter: verses · [/] chapter · m mark · / search · s studies · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
         }
         Focus::Verses => {
-            "Verses: j/k · h/l switch pane · Ctrl+d/u page · gg/G top/bottom · m mark · M note · / search · n/N next/prev · [/] chapter · S study · D add · q quit"
+            "Verses: j/k · h/l switch pane · Ctrl+d/u page · gg/G top/bottom · a add to study · s studies · m mark · M note · / search · n/N next/prev · [/] chapter · S bookmarks · D add · q quit"
         }
     };
     let text = match &app.message {
@@ -338,6 +364,9 @@ fn render_screen(frame: &mut Frame, area: Rect, app: &mut App) {
         Screen::Download => render_download(frame, body_area, app),
         Screen::Languages => render_languages(frame, body_area, app),
         Screen::Study => render_study(frame, body_area, app),
+        Screen::Studies => render_studies(frame, body_area, app),
+        Screen::StudyPicker => render_study_picker(frame, body_area, app),
+        Screen::Notepad => render_notepad(frame, body_area, app),
         Screen::Settings => render_settings(frame, body_area, app),
         Screen::Help => render_help(frame, body_area, app),
         Screen::Reader => {}
@@ -384,6 +413,9 @@ fn screen_title(screen: Screen) -> &'static str {
         Screen::Download => "Add a translation",
         Screen::Languages => "Languages",
         Screen::Study => "Bookmarks & study",
+        Screen::Studies => "Studies",
+        Screen::StudyPicker => "Add to study",
+        Screen::Notepad => "Study",
         Screen::Settings => "Settings",
         Screen::Help => "Keyboard shortcuts",
     }
@@ -755,6 +787,262 @@ fn render_study(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+/// `#grace #love` for the first few tags of a study.
+fn tag_summary(tags: &[String], limit: usize) -> String {
+    tags.iter()
+        .take(limit)
+        .map(|tag| format!("#{tag}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn study_item(
+    study: &oma_bible_core::studies::Study,
+    theme: &oma_bible_core::theme::Theme,
+) -> ListItem<'static> {
+    let mut spans = vec![Span::styled(
+        study.display_title().to_string(),
+        Style::new()
+            .fg(color(theme.foreground))
+            .add_modifier(Modifier::BOLD),
+    )];
+    let verses = match study.verses.len() {
+        0 => String::new(),
+        1 => String::from("  ·  1 verse"),
+        count => format!("  ·  {count} verses"),
+    };
+    spans.push(Span::styled(verses, Style::new().fg(color(theme.muted))));
+    let tags = tag_summary(&study.tags(), 4);
+    if !tags.is_empty() {
+        spans.push(Span::styled(
+            format!("  {tags}"),
+            Style::new().fg(color(theme.accent)),
+        ));
+    }
+    spans.push(Span::styled(
+        format!("  ·  {}", format_date(study.updated)),
+        Style::new().fg(color(theme.muted)),
+    ));
+    ListItem::new(Line::from(spans))
+}
+
+fn render_studies(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let mut notes = Vec::new();
+    let tags = app.studies.tag_counts();
+    if !tags.is_empty() {
+        let mut spans = vec![Span::styled("Tags  ", Style::new().fg(color(theme.muted)))];
+        for (tag, count) in tags.iter().take(10) {
+            spans.push(Span::styled(
+                format!("#{tag}"),
+                Style::new().fg(color(theme.accent)),
+            ));
+            spans.push(Span::styled(
+                format!(" {count}   "),
+                Style::new().fg(color(theme.muted)),
+            ));
+        }
+        notes.push(Line::from(spans));
+    }
+    if !app.studies_query.trim().is_empty() {
+        notes.push(Line::from(Span::styled(
+            format!("Search: {}  ·  / to change", app.studies_query.trim()),
+            Style::new().fg(color(theme.muted)),
+        )));
+    }
+    let [note_area, list_area] =
+        Layout::vertical([Constraint::Length(notes.len() as u16), Constraint::Min(1)]).areas(area);
+    frame.render_widget(Paragraph::new(notes), note_area);
+
+    let items = app
+        .filtered_studies()
+        .into_iter()
+        .map(|study| study_item(study, theme))
+        .collect::<Vec<_>>();
+    let placeholder = if app.studies.is_empty() {
+        "No studies yet. Press n to start one, or a on a verse in the reader."
+    } else {
+        "No studies match. Press / to search again."
+    };
+    render_list(
+        frame,
+        list_area,
+        theme,
+        format!(" Studies ({}) ", app.studies.len()),
+        items,
+        Some(app.studies_selected),
+        placeholder,
+    );
+}
+
+fn render_study_picker(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme();
+    let label = app
+        .study_pick
+        .as_ref()
+        .map(|selection| selection.label.clone())
+        .unwrap_or_default();
+    let mut items = vec![ListItem::new(Line::from(vec![
+        Span::styled("+ New study", Style::new().fg(color(theme.accent))),
+        Span::styled(
+            "  ·  start one with this verse",
+            Style::new().fg(color(theme.muted)),
+        ),
+    ]))];
+    items.extend(
+        app.study_pick_ids()
+            .into_iter()
+            .filter_map(|id| app.studies.get(id))
+            .map(|study| study_item(study, theme)),
+    );
+    render_list(
+        frame,
+        area,
+        theme,
+        format!(" Add {label} to… "),
+        items,
+        Some(app.study_pick_selected),
+        "",
+    );
+}
+
+fn render_notepad(frame: &mut Frame, area: Rect, app: &mut App) {
+    let theme = app.theme().clone();
+    let Some(notepad) = app.notepad.as_ref() else {
+        return;
+    };
+    let study = app.studies.get(notepad.id);
+    let verses: Vec<String> = study
+        .map(|study| study.verses.iter().map(|verse| verse.reference()).collect())
+        .unwrap_or_default();
+    let updated = study
+        .map(|study| format_date(study.updated))
+        .unwrap_or_default();
+    let mut tags = parse_tags(&notepad.title);
+    for tag in parse_tags(&notepad.body.text()) {
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+
+    let verse_height = (verses.len().clamp(1, 5) + 2) as u16;
+    let [title_area, body_area, verses_area, tags_area] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(verse_height),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    let focus = notepad.focus;
+    let muted = Style::new().fg(color(theme.muted));
+
+    // Title.
+    let title_block = panel_block(&theme, " Title ", focus == NotepadFocus::Title)
+        .title_top(Line::from(format!(" Edited {updated} ")).right_aligned());
+    let title_inner = title_block.inner(title_area);
+    let title_line = if notepad.title.is_empty() {
+        Line::from(Span::styled("Untitled study", muted))
+    } else {
+        Line::from(Span::styled(
+            notepad.title.clone(),
+            Style::new()
+                .fg(color(theme.bright_foreground))
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+    frame.render_widget(Paragraph::new(title_line).block(title_block), title_area);
+    if focus == NotepadFocus::Title {
+        let x = unicode_width::UnicodeWidthStr::width(notepad.title.as_str()) as u16;
+        frame.set_cursor_position((
+            (title_inner.x + x).min(title_inner.right().saturating_sub(1)),
+            title_inner.y,
+        ));
+    }
+
+    // Text.
+    let body_block = panel_block(&theme, " Study ", focus == NotepadFocus::Body);
+    let body_inner = body_block.inner(body_area);
+    let width = body_inner.width.max(1) as usize;
+    let height = body_inner.height.max(1) as usize;
+    let Some(notepad) = app.notepad.as_mut() else {
+        return;
+    };
+    notepad.body.width = width;
+    let rows = notepad.body.rows(width);
+    let cursor_row = notepad.body.cursor_row(&rows);
+    if cursor_row < notepad.scroll {
+        notepad.scroll = cursor_row;
+    } else if cursor_row >= notepad.scroll + height {
+        notepad.scroll = cursor_row + 1 - height;
+    }
+    notepad.scroll = notepad.scroll.min(rows.len().saturating_sub(1));
+    let empty = rows.len() == 1 && rows[0].end == 0;
+    let body_lines: Vec<Line> = if empty && focus != NotepadFocus::Body {
+        vec![Line::from(Span::styled(
+            "Write your study… #tags group studies. Press a on a verse in the reader to add it here.",
+            muted,
+        ))]
+    } else {
+        rows.iter()
+            .skip(notepad.scroll)
+            .take(height)
+            .map(|row| {
+                let text = notepad.body.row_text(*row);
+                // Quoted scripture (`> …`) is set apart, as in the desktop app.
+                let quoted = notepad.body.line_text(row.line).starts_with('>');
+                let style = if quoted {
+                    Style::new()
+                        .fg(color(theme.muted))
+                        .add_modifier(Modifier::ITALIC)
+                } else {
+                    Style::new().fg(color(theme.foreground))
+                };
+                Line::from(Span::styled(text, style))
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(body_lines).block(body_block), body_area);
+    if focus == NotepadFocus::Body {
+        let row = rows[cursor_row];
+        let (line, column) = notepad.body.cursor();
+        let x = notepad.body.width_of(line, row.start, column) as u16;
+        let y = (cursor_row - notepad.scroll) as u16;
+        frame.set_cursor_position((
+            (body_inner.x + x).min(body_inner.right().saturating_sub(1)),
+            body_inner.y + y,
+        ));
+    }
+
+    // Verses.
+    let verse_items: Vec<ListItem> = verses.into_iter().map(ListItem::new).collect();
+    let verse_selected = (focus == NotepadFocus::Verses).then_some(notepad.verse_selected);
+    let count = verse_items.len();
+    render_list(
+        frame,
+        verses_area,
+        &theme,
+        format!(" Verses ({count}) "),
+        verse_items,
+        verse_selected,
+        "None yet · press a on a verse in the reader to add it",
+    );
+
+    // Tags.
+    let tag_line = if tags.is_empty() {
+        Line::from(Span::styled(
+            " Tags: write #tags anywhere to group your studies",
+            muted,
+        ))
+    } else {
+        Line::from(vec![
+            Span::styled(" Tags: ", muted),
+            Span::styled(tag_summary(&tags, 12), Style::new().fg(color(theme.accent))),
+        ])
+    };
+    frame.render_widget(Paragraph::new(tag_line), tags_area);
+}
+
 fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme();
     let translation = app
@@ -763,7 +1051,7 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
         .unwrap_or_else(|| String::from("None"));
     let downloads = user_data_dir().display().to_string();
 
-    let rows: [(String, String); 7] = [
+    let rows: [(String, String); 8] = [
         (String::from("Theme"), app.themes.active().name.clone()),
         (
             String::from("Verse numbers"),
@@ -781,6 +1069,13 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
         (
             String::from("Bookmarks"),
             format!("{} saved", app.bookmarks.len()),
+        ),
+        (
+            String::from("Studies"),
+            match app.studies.len() {
+                1 => String::from("1 study"),
+                count => format!("{count} studies"),
+            },
         ),
         (String::from("Downloads folder"), downloads),
         (
@@ -827,6 +1122,8 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("n / N", "Next / previous search match"),
         ("m", "Toggle a bookmark on the selected verse"),
         ("M", "Add or edit a note for the selected verse"),
+        ("a", "Add the selected verse to a study"),
+        ("s", "Your studies (titled notepads)"),
         ("S", "Bookmarks & study screen"),
         ("t", "Switch translations"),
         ("D", "Add a translation from the Bible API"),
@@ -862,6 +1159,11 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("j / k, Enter", "Select and jump to a bookmark"),
         ("x", "Remove the selected bookmark"),
         ("M", "Edit the selected bookmark's note"),
+        ("Studies", "Your studies"),
+        ("n, Enter", "New study · open the selected one"),
+        ("/ #tag", "Search titles, text and verses, or tags"),
+        ("x x", "Delete the selected study"),
+        ("Tab", "Notepad: title, text, verses · Esc saves"),
         ("API", "Add a translation"),
         (
             "j / k, Enter",
@@ -871,7 +1173,10 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("/ / l / r", "Search · language filter · refresh"),
         ("Esc", "Cancel a download or leave the screen"),
     ] {
-        if description == "Bookmarks" || description == "Add a translation" {
+        if matches!(
+            description,
+            "Bookmarks" | "Your studies" | "Add a translation"
+        ) {
             lines.push(Line::from(Span::styled(
                 key,
                 Style::new()
@@ -941,6 +1246,16 @@ fn render_screen_footer(frame: &mut Frame, area: Rect, app: &App) {
         }
         Screen::Languages => "j/k move · Enter select · / search · Esc back",
         Screen::Study => "j/k move · Enter jump · x remove · M edit note · Esc back",
+        Screen::Studies => {
+            "j/k move · Enter open · n new · / search or #tag · x twice delete · Esc back"
+        }
+        Screen::StudyPicker => "j/k move · Enter add · n new study · Esc cancel",
+        Screen::Notepad => match app.notepad.as_ref().map(|notepad| notepad.focus) {
+            Some(NotepadFocus::Verses) => {
+                "Verses: j/k move · Enter read · x remove · Tab next · Esc save & close"
+            }
+            _ => "Tab title/text/verses · write #tags · Ctrl+S save · Esc save & close",
+        },
         Screen::Settings => "j/k move · Enter open/change · Esc back",
         Screen::Help => "Esc back",
         Screen::Reader => "",

@@ -17,6 +17,7 @@ use ratatui::DefaultTerminal;
 
 mod app;
 mod bidi;
+mod notepad;
 mod render;
 
 use app::{App, Screen};
@@ -39,6 +40,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (worker_tx, worker_rx) = mpsc::channel();
 
     let mut app = App::new(library, themes, settings, bookmarks, worker_tx, worker_rx);
+    app.studies = oma_bible_core::studies::Studies::load();
 
     if app.library.translations().is_empty() {
         app.open_download(Screen::Reader);
@@ -65,6 +67,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut terminal = ratatui::init();
     let result = run_app(&mut terminal, &mut app);
     ratatui::restore();
+    app.store_notepad();
     app.save_position();
     result?;
 

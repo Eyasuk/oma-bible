@@ -1,5 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -174,6 +175,12 @@ impl RenderOnce for ReaderView {
                         .for_verse(&translation_abbr, &book_name, chapter_number, verse_number)
                         .len();
                     let has_note = note_count > 0;
+                    // Studies this verse was added to, for the study marker.
+                    let in_studies: Vec<(u64, String)> = state
+                        .studies_for_verse(index)
+                        .into_iter()
+                        .map(|study| (study.id, study.display_title().to_string()))
+                        .collect();
                     let highlight = highlights
                         .find(&translation_abbr, &book_name, chapter_number, verse_number)
                         .map(|highlight| highlight.color);
@@ -368,6 +375,37 @@ impl RenderOnce for ReaderView {
                                         div().text_size(px(10.)).child(note_count.to_string()),
                                     )
                                 }),
+                        );
+                    }
+
+                    if !in_studies.is_empty() {
+                        let study_app = app.clone();
+                        let ids: Vec<u64> = in_studies.iter().map(|(id, _)| *id).collect();
+                        let tip = format!(
+                            "In {}",
+                            in_studies
+                                .iter()
+                                .map(|(_, title)| format!("“{title}”"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "reader-study-{chapter_number}-{index}"
+                                )))
+                                .cursor_pointer()
+                                .text_color(cx.theme().accent)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_click(move |_event, window, cx| {
+                                    cx.stop_propagation();
+                                    study_app.update(cx, |app, cx| {
+                                        app.open_studies_with(ids.clone(), window, cx);
+                                    });
+                                })
+                                .child(Icon::new(IconName::NotebookText).size(px(14.))),
                         );
                     }
 

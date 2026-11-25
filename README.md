@@ -106,6 +106,8 @@ in GPUI, `h` / `l` change chapters directly.
 | `w` / double-click a word | Original Hebrew or Greek words of the verse, with the lexicon (GPUI) |
 | `Ctrl+Shift+D` | Move the shortcut dock to the next edge, or hide it (GPUI) |
 | `Space` / right-click | Open the action wheel (GPUI) |
+| `a` | Add the selected verse (GPUI: or visual range) to a study |
+| `s` | Your studies: titled notepads |
 | `S` | Bookmarks and study screen |
 | `t` | Installed translations |
 | `T` | Themes |
@@ -171,6 +173,39 @@ the verse word by word in Hebrew or Greek. `Tab`, `h` / `l` or `1`–`4` switch
 tabs. Study data is fetched once per chapter and cached in
 `$XDG_CACHE_HOME/oma-bible/api` for offline use. Section headings from the
 translation appear above the verses they introduce.
+
+### Studies
+
+A study is a titled notepad for working through a topic. Press `s` (or
+**Settings → Studies**) for the list, then `n` or **New study**. The notepad
+opens with the title focused; `Enter` moves to the text. Write freely: `Esc`,
+`Ctrl+Enter` or **Done** saves and closes, `Ctrl+S` saves as you go, and
+clicking outside the notepad also keeps what you wrote. A study left completely
+empty is discarded.
+
+- **Add verses.** In the reader, press `a` (or **Add to study** on the wheel)
+  on a verse or a visual range, and pick a study, or **New study** to start one
+  with those verses. The verses are listed in the notepad (click one to read it,
+  `×` to take it off) and their text is quoted into the study.
+- **Marker in the reader.** Verses in any study show a small notepad icon.
+  Hover it to see which studies; click it to open the study (or choose one when
+  the verse is in several). Verses are matched by book code, so the marker shows
+  in every translation.
+- **#topic tags.** Write `#grace`, `#prayer` and so on anywhere in a study.
+  The list shows each study's tags, the tags above the list filter with a click,
+  and `/` searches titles, text and verses; start the search with `#` to match
+  tags (`#gra` finds `#grace`).
+
+On the list, `Enter` opens a study and `x` twice deletes one. Studies live in
+`studies.json`, shared by both apps.
+
+**In the terminal app** studies work the same way, with the keyboard: `s` opens
+the list (also **Settings → Studies**), `a` adds the selected verse, and studies
+show a `•` beside the verse number. The notepad has three parts, title, text and
+verses; `Tab` / `Shift+Tab` move between them. The text is a small editor
+(arrows, `Home` / `End`, `PgUp` / `PgDn`, `Enter` for a new line). In the verse
+list, `Enter` reads a verse and `x` takes it off. `Esc` saves and closes,
+`Ctrl+S` saves as you go, and quitting with `Ctrl+C` keeps what you wrote.
 
 ### Original Hebrew and Greek words
 
@@ -341,6 +376,7 @@ sorted by name. Small sample files for the tests live in
 | Bookmarks and notes | `$XDG_STATE_HOME/oma-bible/bookmarks.json` | `OMA_BIBLE_STATE_DIR` |
 | Verse highlights (GPUI) | `$XDG_STATE_HOME/oma-bible/highlights.json` | `OMA_BIBLE_STATE_DIR` |
 | Study notes (GPUI) | `$XDG_STATE_HOME/oma-bible/notes.json` | `OMA_BIBLE_STATE_DIR` |
+| Studies | `$XDG_STATE_HOME/oma-bible/studies.json` | `OMA_BIBLE_STATE_DIR` |
 | Cross-references and commentaries | `$XDG_CACHE_HOME/oma-bible/api` | `OMA_BIBLE_CACHE_DIR` |
 
 `OMA_BIBLE_DATA_DIR` also redirects downloads so a single override can point the

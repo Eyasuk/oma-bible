@@ -12,6 +12,7 @@ pub enum Tool {
     Highlight,
     Copy,
     Explore,
+    AddToStudy,
     Study,
     Settings,
 }
@@ -31,13 +32,14 @@ impl Tool {
 
     /// The wheel holds the reading actions, clockwise from the top.
     /// Settings stays in the dock and on `,`.
-    pub const WHEEL: [Self; 7] = [
+    pub const WHEEL: [Self; 8] = [
         Self::Chapters,
         Self::Bookmark,
         Self::Note,
         Self::Highlight,
         Self::Copy,
         Self::Explore,
+        Self::AddToStudy,
         Self::Study,
     ];
 
@@ -49,6 +51,7 @@ impl Tool {
             Self::Highlight => IconName::Highlighter,
             Self::Copy => IconName::Copy,
             Self::Explore => IconName::Waypoints,
+            Self::AddToStudy => IconName::NotebookPen,
             Self::Study => IconName::BookMarked,
             Self::Settings => IconName::Settings,
         }
@@ -62,6 +65,7 @@ impl Tool {
             Self::Highlight => "Highlight",
             Self::Copy => "Copy",
             Self::Explore => "Study verse",
+            Self::AddToStudy => "Add to study",
             Self::Study => "Study",
             Self::Settings => "Settings",
         }
@@ -76,6 +80,7 @@ impl Tool {
             Self::Highlight => "H",
             Self::Copy => "y",
             Self::Explore => "r",
+            Self::AddToStudy => "a",
             Self::Study => "S",
             Self::Settings => ",",
         }

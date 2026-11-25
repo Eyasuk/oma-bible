@@ -5,6 +5,7 @@ pub mod fonts;
 pub mod original;
 pub mod remote;
 pub mod storage;
+pub mod studies;
 pub mod study;
 pub mod theme;
 
