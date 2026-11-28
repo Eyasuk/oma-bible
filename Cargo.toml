@@ -23,6 +23,7 @@ flate2 = "1.1.10"
 unicode-bidi = "0.3.18"
 unicode-width = "0.2.3"
 gpui-kit = "0.9.0"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
 # GPUI, the JSON parser and the decompressor are slow unoptimised; build the
 # dependencies optimised even in debug so `cargo run` stays responsive.
