@@ -112,6 +112,7 @@ in GPUI, `h` / `l` change chapters directly.
 | `t` | Installed translations |
 | `T` | Themes |
 | `D` | Add a translation from the Bible API |
+| `p` | Reading plans: today's reading, progress and streak |
 | `,` | Settings overlay (GPUI) |
 | `?` | Keyboard shortcut help |
 | `q` / `Esc` | Leave the current screen, or quit |
@@ -256,6 +257,63 @@ shown in megabytes.
 Switching translations keeps your place: the reader stays on the same book,
 chapter and verse when the new translation has them.
 
+### Reading plans
+
+Press `p` (or **Settings → Reading plans**) for your plans. Five are built in:
+**Bible in a year** (canonical order), **New Testament in 90 days**, **Psalms &
+Proverbs in a month** (31 days, one chapter of Proverbs a day), **Chronological
+in a year** and **Gospels in 30 days**. Pick one and choose the date of day 1
+(`h` / `l` move it a day, `t` is today); several plans can run at once, and each
+plan can only be followed once.
+
+Each plan you follow shows its progress, how many days you are behind, your
+streak (days in a row on which you marked a reading done) and today's reading.
+Open a plan for its days: `Enter` (or a click) reads a day, `Space` / `x` (or
+the circle) marks it done or unread, `t` jumps to today, `p` pauses or resumes,
+`R` twice restarts from day 1 today, and `X` twice stops the plan. While paused
+nothing falls behind; resuming moves the whole schedule on by the days spent
+paused.
+
+A day opened from a plan is followed in the reader: the status line shows
+`Day 12 · Genesis 34–36 · 1/3 read`, the next chapter (`]`, `l`, the `›` arrow)
+goes to the reading's next chapter even when it is in another book, and once
+every chapter has been read to the end (scrolled to the bottom, the last verse
+selected, or left with the next chapter) the day is marked done.
+
+The terminal app has the same screens and keys; the start date is typed
+(`2026-11-28`, `today` or `tomorrow`).
+
+The days are generated, not hand-written: `crates/core/plans/gen_plans.py`
+reads the book and chapter layout of the built-in KJV pack, cuts each plan into
+days of whole chapters balanced by verse count, checks that every plan reads
+each chapter of its books exactly once, and writes `crates/core/plans/plans.json`,
+which is built into the binary. The chronological order is an approximate one
+composed for Oma Bible from the usual placing of each book (Job after Genesis
+11, Psalms with David, the prophets beside Kings and Chronicles, the letters
+inside Acts; the Gospels are read one after another); no published plan is
+copied. Run `python3 crates/core/plans/gen_plans.py --check` to confirm the file
+is current.
+
+Progress lives in `plans.json` beside the other state files, in a shape the
+Android app shares:
+
+```json
+[
+  {
+    "id": 1,
+    "plan": "bible-year",
+    "start": "2026-11-28",
+    "paused": "2026-12-03",
+    "done": [{ "day": 1, "on": "2026-11-28" }],
+    "created": 1795868800,
+    "updated": 1795868800
+  }
+]
+```
+
+`start` is the local date of day 1, `done` lists finished days (1-based) with
+the local date each was marked, and `paused` is present only while paused.
+
 ### Fonts for downloaded languages
 
 When a translation is downloaded, Oma Bible checks whether the system has a
@@ -377,6 +435,7 @@ sorted by name. Small sample files for the tests live in
 | Verse highlights (GPUI) | `$XDG_STATE_HOME/oma-bible/highlights.json` | `OMA_BIBLE_STATE_DIR` |
 | Study notes (GPUI) | `$XDG_STATE_HOME/oma-bible/notes.json` | `OMA_BIBLE_STATE_DIR` |
 | Studies | `$XDG_STATE_HOME/oma-bible/studies.json` | `OMA_BIBLE_STATE_DIR` |
+| Reading plan progress | `$XDG_STATE_HOME/oma-bible/plans.json` | `OMA_BIBLE_STATE_DIR` |
 | Cross-references and commentaries | `$XDG_CACHE_HOME/oma-bible/api` | `OMA_BIBLE_CACHE_DIR` |
 
 `OMA_BIBLE_DATA_DIR` also redirects downloads so a single override can point the

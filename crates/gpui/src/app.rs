@@ -11,6 +11,7 @@ use gpui_kit::*;
 use oma_bible_core::{
     bible::{Library, Translation},
     fonts,
+    plans::{PlanReading, ReadingPlans},
     remote::{self, DownloadControl, RemoteCatalog, RemoteTranslation},
     storage::{Bookmark, Bookmarks, HighlightColor, Highlights, Notes, Settings},
     studies::{Selection, Studies, Study, StudyVerse},
@@ -20,6 +21,7 @@ use oma_bible_core::{
 use crate::actions::*;
 use crate::chrome;
 use crate::explore::{self, Explore, ExploreTab};
+use crate::plans::{self as reading_plans, PlanArm, PlanScrollWatch, PlanStart};
 use crate::reader::ReaderView;
 use crate::theme as app_theme;
 use crate::tools::Tool;
@@ -103,6 +105,8 @@ pub enum Screen {
     Languages,
     Study,
     Studies,
+    Plans,
+    Plan,
     Help,
 }
 
@@ -130,6 +134,7 @@ pub enum Overlay {
     Wheel,
     StudyEditor,
     StudyPicker,
+    PlanStart,
 }
 
 pub enum WorkerMessage {
@@ -249,6 +254,20 @@ pub struct OmaBibleApp {
     pub study_pick_selected: usize,
     /// A study waiting for a second delete press.
     pub study_delete_armed: Option<u64>,
+    pub plans: ReadingPlans,
+    /// Row of the plans screen: plans you follow, then plans to start.
+    pub plans_selected: usize,
+    /// The plan whose days are on screen.
+    pub plan_open: Option<u64>,
+    pub plan_day_selected: usize,
+    /// Restart or stop waiting for a second press.
+    pub plan_armed: Option<PlanArm>,
+    /// A day's reading opened from a plan, marked done once read.
+    pub plan_reading: Option<PlanReading>,
+    pub plan_scroll_watch: PlanScrollWatch,
+    /// The start sheet's plan and date.
+    pub plan_start: Option<PlanStart>,
+    pub plans_return: Screen,
     /// Cross-references, commentary and footnotes for one verse.
     pub explore: Explore,
     /// Give keyboard focus back to the reader on the next render.
@@ -372,6 +391,15 @@ impl OmaBibleApp {
             study_pick: None,
             study_pick_selected: 0,
             study_delete_armed: None,
+            plans: ReadingPlans::load(),
+            plans_selected: 0,
+            plan_open: None,
+            plan_day_selected: 0,
+            plan_armed: None,
+            plan_reading: None,
+            plan_scroll_watch: PlanScrollWatch::default(),
+            plan_start: None,
+            plans_return: Screen::Reader,
             explore: Explore::default(),
             refocus: false,
             overlay: Overlay::None,
@@ -692,7 +720,7 @@ impl OmaBibleApp {
         }
     }
 
-    fn clear_visual(&mut self) {
+    pub(crate) fn clear_visual(&mut self) {
         self.visual_anchor = None;
         self.picked.clear();
         self.drag_anchor = None;
@@ -771,7 +799,7 @@ impl OmaBibleApp {
         let _ = self.settings.save();
     }
 
-    fn clear_search(&mut self) {
+    pub(crate) fn clear_search(&mut self) {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_index = 0;
@@ -996,6 +1024,10 @@ impl OmaBibleApp {
         cx.notify();
     }
     pub fn next_chapter(&mut self, cx: &mut Context<Self>) {
+        // Following a plan's reading, the next chapter is the reading's.
+        if self.next_plan_chapter(cx) {
+            return;
+        }
         self.clear_visual();
         let ch_count = self.book().map(|b| b.chapters.len()).unwrap_or(0);
         if self.chapter_index + 1 < ch_count {
@@ -1124,6 +1156,7 @@ impl OmaBibleApp {
             self.refocus = true;
         }
         self.study_pick = None;
+        self.plan_start = None;
         if self.overlay != Overlay::None {
             self.overlay = Overlay::None;
             cx.notify();
@@ -1233,7 +1266,8 @@ impl OmaBibleApp {
             6 => self.cycle_dock(cx),
             7 => self.toggle_commentary_dropdown(cx),
             8 => self.open_studies(cx),
-            9 => {
+            9 => self.open_plans(cx),
+            10 => {
                 self.overlay = Overlay::None;
                 self.open_help(cx);
             }
@@ -1384,6 +1418,14 @@ impl OmaBibleApp {
                     _ => {}
                 }
             }
+            Overlay::PlanStart => match key {
+                "escape" | "q" => self.close_overlay(cx),
+                "h" | "left" | "k" | "up" | "-" => self.shift_plan_start(-1, cx),
+                "l" | "right" | "j" | "down" | "+" | "=" => self.shift_plan_start(1, cx),
+                "t" => self.shift_plan_start(0, cx),
+                "enter" => self.confirm_plan_start(cx),
+                _ => {}
+            },
             Overlay::Explore => self.handle_explore_key(key, shift, cx),
             Overlay::Wheel => match key {
                 "escape" | "q" | "space" => self.close_overlay(cx),
@@ -1486,6 +1528,8 @@ impl OmaBibleApp {
             Screen::Languages => self.language_options().len(),
             Screen::Study => self.bookmarks.len(),
             Screen::Studies => self.filtered_studies().len(),
+            Screen::Plans => self.plan_rows().len(),
+            Screen::Plan => self.plan_day_count(),
             Screen::Help | Screen::Reader => 0,
         }
     }
@@ -1497,6 +1541,8 @@ impl OmaBibleApp {
             Screen::Languages => self.language_selected,
             Screen::Study => self.study_selected,
             Screen::Studies => self.studies_selected,
+            Screen::Plans => self.plans_selected,
+            Screen::Plan => self.plan_day_selected,
             _ => 0,
         }
     }
@@ -1510,6 +1556,8 @@ impl OmaBibleApp {
             Screen::Languages => self.language_selected = v,
             Screen::Study => self.study_selected = v,
             Screen::Studies => self.studies_selected = v,
+            Screen::Plans => self.plans_selected = v,
+            Screen::Plan => self.plan_day_selected = v,
             _ => {}
         }
         self.screen_scroll.scroll_to_item(v);
@@ -1573,6 +1621,8 @@ impl OmaBibleApp {
             Screen::Study => self.jump_to_selected_bookmark(cx),
             // Opening a study needs the window; Enter and clicks open it.
             Screen::Studies => {}
+            // The plan screens handle their own keys and clicks.
+            Screen::Plans | Screen::Plan => {}
             Screen::Help => self.screen = Screen::Reader,
             Screen::Reader => {
                 self.clear_visual();
@@ -1716,7 +1766,7 @@ impl OmaBibleApp {
     }
 
     fn settings_row_count(&self) -> usize {
-        10
+        11
     }
 
     /// Open or close the commentary list under its settings row.
@@ -2816,6 +2866,12 @@ impl OmaBibleApp {
             self.study_delete_armed = None;
         }
 
+        if matches!(self.screen, Screen::Plans | Screen::Plan)
+            && self.handle_plans_key(key, shift, cx)
+        {
+            return;
+        }
+
         match key {
             "q" if self.screen == Screen::Reader => {
                 self.save_position();
@@ -2906,6 +2962,7 @@ impl OmaBibleApp {
             "s" if shift => self.open_study(cx),
             "S" => self.open_study(cx),
             "s" if !ctrl => self.open_studies(cx),
+            "p" if self.screen == Screen::Reader && !shift && !ctrl => self.open_plans(cx),
             "a" if self.screen == Screen::Reader && !shift && !ctrl => self.open_add_to_study(cx),
             "," => self.open_settings_sheet(cx),
             "M" if self.screen == Screen::Study => {
@@ -3278,6 +3335,8 @@ impl OmaBibleApp {
             Screen::Languages => "Languages",
             Screen::Study => "Study & Bookmarks",
             Screen::Studies => "Studies",
+            Screen::Plans => "Reading plans",
+            Screen::Plan => "Reading plan",
             Screen::Help => "Help",
         }
     }
@@ -3317,9 +3376,11 @@ impl Render for OmaBibleApp {
         }
         self.poll_worker(cx);
         self.clamp_indices();
+        self.track_plan_reading();
 
         let body: AnyElement = match self.screen {
             Screen::Reader => IntoElement::into_any_element(ReaderView::new(cx.entity())),
+            Screen::Plans | Screen::Plan => reading_plans::render_screen(self, cx),
             _ => render_simple_screen(self, cx).into_any_element(),
         };
 
@@ -3456,7 +3517,19 @@ fn render_status_bar(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyEle
         .px(px(18.))
         .py(px(5.))
         .on_scroll(cx.listener(scroll_reading_by))
-        .child(div().flex_1())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .children(
+                    (app.screen == Screen::Reader)
+                        .then(|| app.plan_reading_label())
+                        .flatten(),
+                ),
+        )
         .child(
             div()
                 .flex_1()
@@ -3492,11 +3565,12 @@ fn render_overlay(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> Option<An
         Overlay::Wheel => Some(chrome::render_wheel(app, cx)),
         Overlay::StudyEditor => Some(render_study_editor(app, cx)),
         Overlay::StudyPicker => Some(render_study_picker(app, cx)),
+        Overlay::PlanStart => Some(reading_plans::render_plan_start(app, cx)),
     }
 }
 
 /// A small rounded label used for a study's verses and tags.
-fn chip(id: SharedString, cx: &mut Context<OmaBibleApp>) -> Stateful<Div> {
+pub(crate) fn chip(id: SharedString, cx: &mut Context<OmaBibleApp>) -> Stateful<Div> {
     h_flex()
         .id(id)
         .flex_shrink_0()
@@ -4045,7 +4119,7 @@ pub fn note_body(text: &str, size: f32, cx: &App) -> AnyElement {
     column.into_any_element()
 }
 
-fn sheet_header(
+pub(crate) fn sheet_header(
     eyebrow: &'static str,
     title: String,
     aside: String,
@@ -4078,7 +4152,7 @@ fn sheet_header(
         .into_any_element()
 }
 
-fn sheet_footer(
+pub(crate) fn sheet_footer(
     hint: &'static str,
     action: impl IntoElement,
     cx: &mut Context<OmaBibleApp>,
@@ -4102,7 +4176,7 @@ fn sheet_footer(
         .into_any_element()
 }
 
-fn text_button(
+pub(crate) fn text_button(
     id: &'static str,
     icon: IconName,
     label: &'static str,
@@ -4488,6 +4562,15 @@ fn render_settings_sheet(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> An
             match app.studies.len() {
                 1 => "1 study".to_string(),
                 n => format!("{n} studies"),
+            },
+            true,
+        ),
+        (
+            IconName::CalendarDays,
+            "Reading plans",
+            match app.plans.len() {
+                0 => "Start one".to_string(),
+                n => format!("Following {n}"),
             },
             true,
         ),
@@ -5065,7 +5148,7 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
             "Your study notepads. n new · Enter open · / search or #tag · x delete · Esc back"
         }
         Screen::Help => "Keyboard shortcuts and usage. Esc or q to close",
-        Screen::Reader => "",
+        Screen::Plans | Screen::Plan | Screen::Reader => "",
     };
 
     let items: Vec<(String, bool, bool)> = match app.screen {
@@ -5284,6 +5367,12 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
                 false,
             ),
             (
+                "p · reading plans · Space marks a day done · reading to a chapter's end counts"
+                    .to_string(),
+                false,
+                false,
+            ),
+            (
                 "drag to select text · Ctrl+C copies · Ctrl+Shift+D moves the shortcut dock"
                     .to_string(),
                 false,
@@ -5301,7 +5390,7 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
                 false,
             ),
         ],
-        Screen::Reader => vec![],
+        Screen::Plans | Screen::Plan | Screen::Reader => vec![],
     };
 
     v_flex().size_full().items_center().child(
