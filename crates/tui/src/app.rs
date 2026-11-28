@@ -7,6 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oma_bible_core::{
     bible::{BibleBook, Chapter, Library, Translation},
     fonts,
+    plans::{Date, PlanReading, ReadingPlans},
     remote::{
         DownloadControl, RemoteCatalog, RemoteTranslation, download_translation, save_download,
     },
@@ -17,6 +18,7 @@ use oma_bible_core::{
 };
 
 use crate::notepad::{Editor, Notepad, NotepadFocus};
+use crate::plans::PlanArm;
 
 /// Messages sent from worker threads back to the UI.
 pub(crate) enum WorkerMessage {
@@ -41,6 +43,8 @@ pub(crate) enum Screen {
     Studies,
     StudyPicker,
     Notepad,
+    Plans,
+    Plan,
     Settings,
     Help,
 }
@@ -78,6 +82,7 @@ pub(crate) enum InputKind {
     DownloadFilter,
     LanguageFilter,
     StudyFilter,
+    PlanStart,
 }
 
 pub(crate) struct InputPrompt {
@@ -141,6 +146,22 @@ pub(crate) struct App {
     pub study_pick_selected: usize,
     pub notepad: Option<Notepad>,
     studies_return: Screen,
+
+    pub plans: ReadingPlans,
+    /// Row of the plans screen: plans you follow, then plans to start.
+    pub plans_selected: usize,
+    /// The plan whose days are on screen.
+    pub plan_open: Option<u64>,
+    pub plan_day_selected: usize,
+    /// Restart or stop waiting for a second press.
+    pub plan_armed: Option<PlanArm>,
+    /// A day's reading opened from a plan, marked done when read.
+    pub plan_reading: Option<PlanReading>,
+    /// Built-in plan waiting for its start date.
+    pub plan_start_pick: Option<String>,
+    pub plans_return: Screen,
+    /// Fixed date for tests; the local date otherwise.
+    pub today_override: Option<Date>,
 
     pub input: Option<InputPrompt>,
     pub note_target: Option<NoteTarget>,
@@ -211,6 +232,15 @@ impl App {
             study_pick_selected: 0,
             notepad: None,
             studies_return: Screen::Reader,
+            plans: ReadingPlans::default(),
+            plans_selected: 0,
+            plan_open: None,
+            plan_day_selected: 0,
+            plan_armed: None,
+            plan_reading: None,
+            plan_start_pick: None,
+            plans_return: Screen::Reader,
+            today_override: None,
             input: None,
             note_target: None,
             pending_g: false,
@@ -585,7 +615,7 @@ impl App {
         }
     }
 
-    fn clear_search(&mut self) {
+    pub(crate) fn clear_search(&mut self) {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_index = 0;
@@ -634,6 +664,7 @@ impl App {
 
         if self.screen == Screen::Reader {
             self.handle_reader_key(key);
+            self.track_plan_reading();
         } else {
             self.handle_screen_key(key);
         }
@@ -654,6 +685,7 @@ impl App {
             KeyCode::Char('D') => self.open_download(Screen::Reader),
             KeyCode::Char('a') => self.open_add_to_study(),
             KeyCode::Char('s') => self.open_studies(Screen::Reader),
+            KeyCode::Char('p') => self.open_plans(Screen::Reader),
             KeyCode::Char('S') => {
                 self.screen = Screen::Study;
                 self.study_selected = 0;
@@ -672,7 +704,11 @@ impl App {
             KeyCode::Char('n') => self.next_match(true),
             KeyCode::Char('N') => self.next_match(false),
             KeyCode::Char('[') => self.previous_chapter(),
-            KeyCode::Char(']') => self.next_chapter(),
+            KeyCode::Char(']') => {
+                if !self.next_plan_chapter() {
+                    self.next_chapter();
+                }
+            }
             KeyCode::Char('h') | KeyCode::Left => self.focus = self.focus.previous(),
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::BackTab => self.focus = self.focus.previous(),
@@ -702,6 +738,11 @@ impl App {
         if !matches!(key.code, KeyCode::Char('x') | KeyCode::Delete) {
             self.study_delete_armed = None;
         }
+
+        if self.screen == Screen::Plan && self.handle_plan_key(key) {
+            return;
+        }
+        self.plan_armed = None;
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.close_screen(),
@@ -740,6 +781,12 @@ impl App {
             Screen::Download => self.download_return,
             Screen::Languages => Screen::Download,
             Screen::Studies => self.studies_return,
+            Screen::Plans => self.plans_return,
+            Screen::Plan => {
+                self.plan_open = None;
+                self.open_plans(self.plans_return);
+                Screen::Plans
+            }
             Screen::StudyPicker => {
                 self.study_pick = None;
                 Screen::Reader
@@ -759,7 +806,8 @@ impl App {
             Screen::Study => self.jump_to_selected_bookmark(),
             Screen::Studies => self.open_selected_study(),
             Screen::StudyPicker => self.apply_study_pick(),
-            Screen::Notepad => {}
+            Screen::Plans => self.activate_plan_row(),
+            Screen::Plan | Screen::Notepad => {}
             Screen::Settings => self.activate_setting(),
             Screen::Help => self.screen = Screen::Reader,
             Screen::Reader => {}
@@ -811,8 +859,9 @@ impl App {
                 self.study_selected = 0;
             }
             5 => self.open_studies(Screen::Settings),
-            6 => self.message = Some(format!("Translations: {}", user_data_dir().display())),
-            7 => self.screen = Screen::Help,
+            6 => self.open_plans(Screen::Settings),
+            7 => self.message = Some(format!("Translations: {}", user_data_dir().display())),
+            8 => self.screen = Screen::Help,
             _ => {}
         }
     }
@@ -929,10 +978,11 @@ impl App {
                 self.studies_query = prompt.value.trim().to_string();
                 self.studies_selected = 0;
             }
+            InputKind::PlanStart => self.commit_plan_start(&prompt.value),
         }
     }
 
-    fn open_input(&mut self, kind: InputKind, label: impl Into<String>, value: String) {
+    pub(crate) fn open_input(&mut self, kind: InputKind, label: impl Into<String>, value: String) {
         self.input = Some(InputPrompt {
             kind,
             label: label.into(),
@@ -1419,6 +1469,8 @@ impl App {
             Screen::Study => self.bookmarks.len(),
             Screen::Studies => self.filtered_studies().len(),
             Screen::StudyPicker => self.studies.len() + 1,
+            Screen::Plans => self.plan_rows().len(),
+            Screen::Plan => self.plan_day_count(),
             Screen::Settings => SETTINGS_ROWS,
             Screen::Reader | Screen::Help | Screen::Notepad => 0,
         }
@@ -1433,6 +1485,8 @@ impl App {
             Screen::Study => self.study_selected,
             Screen::Studies => self.studies_selected,
             Screen::StudyPicker => self.study_pick_selected,
+            Screen::Plans => self.plans_selected,
+            Screen::Plan => self.plan_day_selected,
             Screen::Settings => self.settings_selected,
             Screen::Reader | Screen::Help | Screen::Notepad => 0,
         }
@@ -1450,6 +1504,8 @@ impl App {
             Screen::Study => self.study_selected = value,
             Screen::Studies => self.studies_selected = value,
             Screen::StudyPicker => self.study_pick_selected = value,
+            Screen::Plans => self.plans_selected = value,
+            Screen::Plan => self.plan_day_selected = value,
             Screen::Settings => self.settings_selected = value.min(SETTINGS_ROWS - 1),
             Screen::Reader | Screen::Help | Screen::Notepad => {}
         }
@@ -1820,7 +1876,7 @@ impl App {
     }
 }
 
-const SETTINGS_ROWS: usize = 8;
+const SETTINGS_ROWS: usize = 9;
 
 pub(crate) fn step(index: usize, delta: isize, count: usize) -> usize {
     if count == 0 {
@@ -1879,6 +1935,122 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn kjv_app() -> App {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut library = Library::new();
+        library.add(oma_bible_core::bundle::translation().expect("built-in KJV"));
+        let mut app = App::new(
+            library,
+            ThemeCatalog::fallback_only(),
+            Settings::default(),
+            Bookmarks::default(),
+            sender,
+            receiver,
+        );
+        app.today_override = Date::parse("2026-11-28");
+        app
+    }
+
+    #[test]
+    fn a_plan_is_started_read_and_marked_done_by_reading_to_the_end() {
+        let mut app = kjv_app();
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.screen, Screen::Plans);
+        assert_eq!(app.plan_rows().len(), 5);
+
+        // The last plan offered is the Gospels in 30 days; start it today.
+        app.handle_key(key(KeyCode::Char('G')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.input.as_ref().map(|prompt| prompt.value.as_str()),
+            Some("2026-11-28")
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Plan);
+        let id = app.plan_open.unwrap();
+        assert_eq!(app.plans.get(id).unwrap().plan, "gospels-30");
+
+        // Day 1 is Matthew 1–5: open it, read each chapter to the end.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Reader);
+        assert_eq!(app.current_reference().unwrap().1, "Matthew");
+        app.handle_key(key(KeyCode::Char('G')));
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Char(']')));
+        }
+        assert_eq!(app.chapter().unwrap().number, 5);
+        assert!(!app.plans.get(id).unwrap().is_done(1));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert!(app.plans.get(id).unwrap().is_done(1));
+        assert!(app.plan_reading.is_none());
+
+        // Back on the plan, Space marks the next day; R and X need two presses.
+        app.open_plans(Screen::Reader);
+        assert_eq!(app.plan_rows()[0], crate::plans::PlanRow::Active(id));
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.plan_day_selected, 1);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.plans.get(id).unwrap().is_done(2));
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.plans.get(id).unwrap().done.len(), 2);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert!(app.plans.get(id).unwrap().done.is_empty());
+        app.handle_key(key(KeyCode::Char('X')));
+        app.handle_key(key(KeyCode::Char('X')));
+        assert!(app.plans.is_empty());
+        assert_eq!(app.screen, Screen::Plans);
+    }
+
+    #[test]
+    fn plan_screens_draw_progress_and_days() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = kjv_app();
+        let id = app
+            .plans
+            .start("bible-year", Date::parse("2026-11-20").unwrap());
+        app.plans.mark(id, 1, Date::parse("2026-11-27").unwrap());
+        app.plans.mark(id, 2, Date::parse("2026-11-28").unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let text = |terminal: &Terminal<TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+
+        app.open_plans(Screen::Reader);
+        terminal
+            .draw(|frame| crate::render::ui(frame, &mut app))
+            .unwrap();
+        let screen = text(&terminal);
+        assert!(screen.contains("Bible in a year"));
+        assert!(screen.contains("Day 9 of 365 · 0% · 6 days behind · 2-day streak"));
+        assert!(screen.contains("Gospels in 30 days"));
+
+        app.handle_key(key(KeyCode::Enter));
+        terminal
+            .draw(|frame| crate::render::ui(frame, &mut app))
+            .unwrap();
+        let screen = text(&terminal);
+        assert!(screen.contains("Genesis 7–10"));
+        assert!(screen.contains("behind"));
+    }
+
+    #[test]
+    fn plan_start_dates_accept_words_and_reject_nonsense() {
+        let app = kjv_app();
+        let today = Date::parse("2026-11-28").unwrap();
+        assert_eq!(app.parse_start("today"), Some(today));
+        assert_eq!(app.parse_start(" Tomorrow "), Some(today.add_days(1)));
+        assert_eq!(app.parse_start("2026-12-01"), Date::parse("2026-12-01"));
+        assert_eq!(app.parse_start("next week"), None);
     }
 
     #[test]
