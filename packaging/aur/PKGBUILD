@@ -26,8 +26,8 @@ license=('MIT')
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/oma-bible-$pkgver-x86_64-linux.tar.gz"
         "$url/releases/download/v$pkgver/oma-bible-tui-$pkgver-x86_64-linux.tar.gz")
-sha256sums=('3a63502ed849131ae4421f7e909cf0fc6ee296e5d3d201d3279682377cf640df'
-            '44893f8a66cf4a62db1af5a4c3e5d858145d876888fd56015f7211442e99cf2d')
+sha256sums=('81e7acd2c9f12704fc97a84f9b699392aedb0401e634ccf914ff76230deffba7'
+            'deeab8c0cfd16203011f81a7b53ce5eec2425d35f81a39137aa1b5201d90c2d2')
 
 package_oma-bible-bin() {
   pkgdesc="Quiet, native Bible reader with study tools (desktop app)"
