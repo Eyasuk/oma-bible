@@ -23,8 +23,6 @@ pub(crate) struct Notepad {
     pub verse_selected: usize,
     /// First display row shown, kept by the renderer.
     pub scroll: usize,
-    /// Where Esc returns to.
-    pub came_from: crate::app::Screen,
 }
 
 /// A row of a wrapped line: characters `start..end` of line `line`.
@@ -88,6 +86,17 @@ impl Editor {
     pub fn insert(&mut self, character: char) {
         self.lines[self.line].insert(self.column, character);
         self.column += 1;
+    }
+
+    /// Insert text at the cursor; `\n` starts a new line.
+    pub fn insert_text(&mut self, text: &str) {
+        for character in text.chars() {
+            if character == '\n' {
+                self.newline();
+            } else {
+                self.insert(character);
+            }
+        }
     }
 
     pub fn newline(&mut self) {
@@ -270,6 +279,15 @@ impl Editor {
 
     pub fn row_text(&self, row: Row) -> String {
         self.lines[row.line][row.start..row.end].iter().collect()
+    }
+}
+
+/// A study's text as the notepad opens it: after a closing quote the
+/// cursor starts on a fresh line, not glued to the reference.
+pub(crate) fn writing_text(body: &str) -> String {
+    match body.rsplit('\n').next() {
+        Some(last) if last.starts_with('>') => format!("{body}\n\n"),
+        _ => body.to_string(),
     }
 }
 

@@ -13,34 +13,36 @@ pub enum Tool {
     Copy,
     Explore,
     AddToStudy,
-    Study,
+    NewStudy,
+    PickStudy,
+    Studies,
+    Notepad,
     Settings,
 }
 
 impl Tool {
     /// The dock stays minimal: verse actions, then navigation and settings
     /// after a divider.
-    pub const DOCK: [Self; 7] = [
+    pub const DOCK: [Self; 8] = [
         Self::Bookmark,
         Self::Note,
         Self::Highlight,
         Self::Copy,
         Self::Explore,
         Self::Chapters,
+        Self::Notepad,
         Self::Settings,
     ];
 
-    /// The wheel holds the reading actions, clockwise from the top.
-    /// Settings stays in the dock and on `,`.
-    pub const WHEEL: [Self; 8] = [
-        Self::Chapters,
-        Self::Bookmark,
-        Self::Note,
-        Self::Highlight,
-        Self::Copy,
-        Self::Explore,
+    /// The wheel is for studying, clockwise from the top; the everyday
+    /// verse actions live in the dock.
+    pub const WHEEL: [Self; 6] = [
         Self::AddToStudy,
-        Self::Study,
+        Self::NewStudy,
+        Self::PickStudy,
+        Self::Explore,
+        Self::Studies,
+        Self::Notepad,
     ];
 
     pub fn icon(self) -> IconName {
@@ -52,7 +54,10 @@ impl Tool {
             Self::Copy => IconName::Copy,
             Self::Explore => IconName::Waypoints,
             Self::AddToStudy => IconName::NotebookPen,
-            Self::Study => IconName::BookMarked,
+            Self::NewStudy => IconName::BookPlus,
+            Self::PickStudy => IconName::ListPlus,
+            Self::Studies => IconName::LibraryBig,
+            Self::Notepad => IconName::NotebookText,
             Self::Settings => IconName::Settings,
         }
     }
@@ -66,7 +71,10 @@ impl Tool {
             Self::Copy => "Copy",
             Self::Explore => "Study verse",
             Self::AddToStudy => "Add to study",
-            Self::Study => "Study",
+            Self::NewStudy => "New study from verse",
+            Self::PickStudy => "Add to another study",
+            Self::Studies => "Your studies",
+            Self::Notepad => "Notepad",
             Self::Settings => "Settings",
         }
     }
@@ -81,7 +89,10 @@ impl Tool {
             Self::Copy => "y",
             Self::Explore => "r",
             Self::AddToStudy => "a",
-            Self::Study => "S",
+            Self::NewStudy => "i",
+            Self::PickStudy => "A",
+            Self::Studies => "s",
+            Self::Notepad => "Ctrl+N",
             Self::Settings => ",",
         }
     }
@@ -89,6 +100,9 @@ impl Tool {
     /// Navigation and settings are app chrome, not verse actions; the dock
     /// separates them.
     pub fn is_verse_action(self) -> bool {
-        !matches!(self, Self::Chapters | Self::Study | Self::Settings)
+        !matches!(
+            self,
+            Self::Chapters | Self::Studies | Self::Notepad | Self::Settings
+        )
     }
 }

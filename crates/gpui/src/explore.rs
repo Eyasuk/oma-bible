@@ -89,6 +89,8 @@ pub struct Explore {
     /// once the chapter's words arrive.
     pub clicked: Option<ClickedWord>,
     pub scroll: ScrollHandle,
+    /// Scroll of the study's commentary sheet.
+    pub study_scroll: ScrollHandle,
 }
 
 impl Default for Explore {
@@ -105,6 +107,7 @@ impl Default for Explore {
             word: None,
             clicked: None,
             scroll: ScrollHandle::new(),
+            study_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -245,6 +248,11 @@ impl OmaBibleApp {
             .detach();
         }
 
+        self.ensure_commentary(book, chapter, cx);
+    }
+
+    /// Fetch one chapter of the chosen commentary, once.
+    fn ensure_commentary(&mut self, book: String, chapter: u32, cx: &mut Context<Self>) {
         let commentary = self.commentary_id();
         let key = (commentary.clone(), book.clone(), chapter);
         if !self.explore.commentaries.contains_key(&key) {
@@ -365,6 +373,191 @@ impl OmaBibleApp {
         }
         let current = self.picked_word().unwrap_or(0) as isize;
         self.pick_word((current + delta).rem_euclid(count as isize) as usize, cx);
+    }
+
+    /// Ctrl+R in the notepad: what the commentary says about the verses of
+    /// the open study, passage by passage.
+    pub fn open_study_commentary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.study_editor.is_none() {
+            return;
+        }
+        let _ = self.store_study_editor(false, cx);
+        self.explore.study_scroll.set_offset(point(px(0.), px(0.)));
+        self.overlay = Overlay::StudyCommentary;
+        window.focus(&self.focus_handle, cx);
+        self.load_study_commentary(cx);
+        cx.notify();
+    }
+
+    fn load_study_commentary(&mut self, cx: &mut Context<Self>) {
+        self.ensure_commentary_list(cx);
+        let Some(study) = self
+            .study_editor
+            .as_ref()
+            .and_then(|editor| self.studies.get(editor.id))
+        else {
+            return;
+        };
+        let mut chapters: Vec<(String, u32)> = Vec::new();
+        for verse in &study.verses {
+            let key = (verse.book_id.clone(), verse.chapter);
+            if !verse.book_id.is_empty() && !chapters.contains(&key) {
+                chapters.push(key);
+            }
+        }
+        for (book, chapter) in chapters {
+            self.ensure_commentary(book, chapter, cx);
+        }
+    }
+
+    /// Name of the chosen commentary.
+    fn commentary_name(&self) -> String {
+        let id = self.commentary_id();
+        match &self.explore.commentary_list {
+            Some(Fetch::Ready(list)) => list
+                .iter()
+                .find(|commentary| commentary.id == id)
+                .map(|commentary| commentary.title().to_string())
+                .unwrap_or(id),
+            _ => id,
+        }
+    }
+
+    /// Put a commentary passage into the open study, at its cursor, and go
+    /// back to writing.
+    pub fn quote_commentary(&mut self, quote: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.study_editor else {
+            return;
+        };
+        let body = editor.body.clone();
+        let at_line_start = body.read(cx).cursor_position().character == 0;
+        let block = if at_line_start {
+            format!("{quote}\n\n")
+        } else {
+            format!("\n\n{quote}\n\n")
+        };
+        body.update(cx, |state, cx| state.insert(block, window, cx));
+        let _ = self.store_study_editor(false, cx);
+        self.close_overlay(cx);
+        self.set_status("Quoted the commentary into your study", cx);
+    }
+
+    /// The commentary on the open study's verses; verses one passage
+    /// discusses share it.
+    pub fn study_passages(&self) -> Vec<StudyPassage> {
+        let Some(study) = self
+            .study_editor
+            .as_ref()
+            .and_then(|editor| self.studies.get(editor.id))
+        else {
+            return Vec::new();
+        };
+        let id = self.commentary_id();
+        let name = self.commentary_name();
+        let mut passages: Vec<(Option<PassageKey>, StudyPassage)> = Vec::new();
+        for verse in &study.verses {
+            let reference = verse.reference();
+            let (key, body) = if verse.book_id.is_empty() {
+                (
+                    None,
+                    Err("This translation does not say which book this is.".to_string()),
+                )
+            } else {
+                match self.explore.commentaries.get(&(
+                    id.clone(),
+                    verse.book_id.clone(),
+                    verse.chapter,
+                )) {
+                    None | Some(Fetch::Loading) => (None, Err("Loading…".to_string())),
+                    Some(Fetch::Failed(error)) => (None, Err(format!("Could not load: {error}"))),
+                    Some(Fetch::Ready(None)) => {
+                        (None, Err(format!("{name} does not cover this book.")))
+                    }
+                    Some(Fetch::Ready(Some(chapter))) => match chapter.for_verse(verse.verse) {
+                        Some(section) => {
+                            let covers = match section.end {
+                                Some(end) => format!("on verses {}–{end}", section.start),
+                                None => format!("from verse {}", section.start),
+                            };
+                            (
+                                Some((verse.book_id.clone(), verse.chapter, section.start)),
+                                Ok((covers, section.text.to_string())),
+                            )
+                        }
+                        None => (None, Err(format!("{name} says nothing on this verse."))),
+                    },
+                }
+            };
+            if let Some(existing) = key.as_ref().and_then(|key| {
+                passages
+                    .iter_mut()
+                    .find(|(other, _)| other.as_ref() == Some(key))
+            }) {
+                existing.1.references.push(reference);
+                continue;
+            }
+            passages.push((
+                key,
+                StudyPassage {
+                    references: vec![reference],
+                    body,
+                    quote: None,
+                },
+            ));
+        }
+        passages
+            .into_iter()
+            .map(|(_, mut passage)| {
+                if let Ok((_, text)) = &passage.body {
+                    passage.quote = Some(format!(
+                        "> {} — {name} on {}",
+                        excerpt(text),
+                        passage.references.join(", ")
+                    ));
+                }
+                passage
+            })
+            .collect()
+    }
+
+    pub fn handle_study_commentary_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = key.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
+            let quote = self
+                .study_passages()
+                .into_iter()
+                .nth(index)
+                .and_then(|passage| passage.quote);
+            if let Some(quote) = quote {
+                self.quote_commentary(quote, window, cx);
+            }
+            return;
+        }
+        match key {
+            "escape" | "q" => self.close_overlay(cx),
+            "c" => {
+                self.cycle_commentary(cx);
+                self.load_study_commentary(cx);
+            }
+            "j" | "down" | "k" | "up" | "pagedown" | "pageup" => {
+                let offset = self.explore.study_scroll.offset();
+                let delta = match key {
+                    "j" | "down" => -60.,
+                    "k" | "up" => 60.,
+                    "pagedown" => -400.,
+                    _ => 400.,
+                };
+                let max = self.explore.study_scroll.max_offset();
+                let y = (offset.y + px(delta)).clamp(-max.y, px(0.));
+                self.explore.study_scroll.set_offset(point(offset.x, y));
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     /// Switch to the next commentary the API offers.
@@ -629,7 +822,7 @@ pub fn render_explore(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyEl
             div()
                 .id("explore-body")
                 .w_full()
-                .h(px(440.))
+                .h(app.sheet_body_height(440.))
                 .overflow_y_scroll()
                 .track_scroll(&app.explore.scroll)
                 .px(px(18.))
@@ -1098,4 +1291,186 @@ fn word_detail(app: &OmaBibleApp, word: &OriginalWord, cx: &App) -> AnyElement {
         .child(div().h(px(1.)).w_full().bg(cx.theme().border))
         .child(lexicon)
         .into_any_element()
+}
+
+/// Book code, chapter and first verse of a commentary passage.
+type PassageKey = (String, u32, u32);
+
+/// What a commentary says on some of a study's verses.
+pub struct StudyPassage {
+    pub references: Vec<String>,
+    /// `(which verses it covers, text)`, or why there is none.
+    pub body: Result<(String, String), String>,
+    /// The passage as a quote line for the study.
+    pub quote: Option<String>,
+}
+
+/// The first paragraph of a commentary passage, cut to a quotable length.
+fn excerpt(text: &str) -> String {
+    const LIMIT: usize = 480;
+    let first = text
+        .split('\n')
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if first.chars().count() <= LIMIT {
+        return first.to_string();
+    }
+    let cut: String = first.chars().take(LIMIT).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{cut}…")
+}
+
+/// The commentary on a study's verses: one card per passage the commentary
+/// discusses, each with a button to quote it into the study.
+pub fn render_study_commentary(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+    let Some(study) = app
+        .study_editor
+        .as_ref()
+        .and_then(|editor| app.studies.get(editor.id))
+    else {
+        return crate::app::overlay_shell(cx, 720., div());
+    };
+    let name = app.commentary_name();
+    let muted = cx.theme().muted_foreground;
+
+    let passages = app.study_passages();
+
+    let mut list = v_flex().w_full().gap(px(12.));
+    if passages.is_empty() {
+        list = list.child(message(
+            "No verses in this study yet. In the Bible, press a on a verse to add it; its commentary shows here.",
+            cx,
+        ));
+    }
+    for (index, passage) in passages.into_iter().enumerate() {
+        let references = passage.references.join(", ");
+        let mut card = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(14.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .text_color(cx.theme().accent)
+                            .child(Icon::new(IconName::BookOpen).size(px(13.)))
+                            .child(references.clone()),
+                    )
+                    .when_some(passage.body.as_ref().ok(), |row, (covers, _)| {
+                        let quote = passage.quote.clone().unwrap_or_default();
+                        let hover = cx.theme().selection;
+                        row.child(
+                            h_flex()
+                                .id(SharedString::from(format!("commentary-quote-{index}")))
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(cx.theme().muted)
+                                .text_size(px(12.))
+                                .hover(move |style| style.bg(hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.quote_commentary(quote.clone(), window, cx);
+                                }))
+                                .child(Icon::new(IconName::TextQuote).size(px(13.)))
+                                .child(if index < 9 {
+                                    format!("Quote {covers} · {}", index + 1)
+                                } else {
+                                    format!("Quote {covers}")
+                                }),
+                        )
+                    }),
+            );
+        card = match passage.body {
+            Ok((_, text)) => card.children(paragraphs(&text, cx)),
+            Err(note) => card.child(div().text_size(px(13.)).text_color(muted).child(note)),
+        };
+        list = list.child(card);
+    }
+
+    let chooser = h_flex()
+        .id("study-commentary-choose")
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .py(px(6.))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(cx.theme().muted)
+        .text_size(px(12.))
+        .hover({
+            let hover = cx.theme().selection;
+            move |style| style.bg(hover)
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.cycle_commentary(cx);
+            this.load_study_commentary(cx);
+        }))
+        .child(Icon::new(IconName::BookText).size(px(13.)))
+        .child(name.clone())
+        .child(div().text_color(muted).child("· c to change"));
+
+    let card = v_flex()
+        .w_full()
+        .rounded(px(18.))
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(cx.theme().border)
+        .shadow_xl()
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .px(px(24.))
+                .pt(px(20.))
+                .pb(px(14.))
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(div().text_size(px(11.)).text_color(muted).child("COMMENTARY ON YOUR STUDY"))
+                        .child(div().text_size(px(18.)).child(study.display_title().to_string())),
+                )
+                .child(chooser),
+        )
+        .child(
+            div()
+                .id("study-commentary-body")
+                .w_full()
+                .h(app.sheet_body_height(460.))
+                .overflow_y_scroll()
+                .track_scroll(&app.explore.study_scroll)
+                .px(px(18.))
+                .pb(px(16.))
+                .child(list),
+        )
+        .child(
+            div()
+                .w_full()
+                .px(px(24.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .text_size(px(11.))
+                .text_color(muted)
+                .child("j/k scroll · c next commentary · 1–9 quote a passage into your study · Esc back to writing"),
+        );
+
+    crate::app::overlay_shell(cx, 720., card)
 }

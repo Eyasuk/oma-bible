@@ -5,6 +5,7 @@
 //! collapsed — so the reading column remains the only loud thing on screen.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -106,6 +107,9 @@ fn dock_button(app: &OmaBibleApp, tool: Tool, cx: &mut Context<OmaBibleApp>) -> 
             cx.theme().muted_foreground
         })
         .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+        .tooltip(move |window, cx| {
+            Tooltip::new(format!("{} · {}", tool.label(), tool.key())).build(window, cx)
+        })
         .on_click(cx.listener(move |this, _, window, cx| this.run_tool(tool, window, cx)))
         .child(Icon::new(tool.icon()).size(px(16.)))
         .into_any_element()
