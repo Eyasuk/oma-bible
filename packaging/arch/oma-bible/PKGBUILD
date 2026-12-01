@@ -16,7 +16,7 @@
 # packaging/aur/PKGBUILD.
 
 pkgname=oma-bible
-pkgver=0.1.2
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Quiet, native Bible reader with study tools (desktop app)"
 arch=('x86_64' 'aarch64')

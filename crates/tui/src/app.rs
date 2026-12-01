@@ -7,13 +7,18 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oma_bible_core::{
     bible::{BibleBook, Chapter, Library, Translation},
     fonts,
+    plans::{Date, PlanReading, ReadingPlans},
     remote::{
         DownloadControl, RemoteCatalog, RemoteTranslation, download_translation, save_download,
     },
     storage::{Bookmark, Bookmarks, Settings},
+    studies::{Selection, Studies, Study},
     theme::{Theme, ThemeCatalog},
     user_data_dir,
 };
+
+use crate::notepad::{Editor, Notepad, NotepadFocus};
+use crate::plans::PlanArm;
 
 /// Messages sent from worker threads back to the UI.
 pub(crate) enum WorkerMessage {
@@ -35,6 +40,11 @@ pub(crate) enum Screen {
     Download,
     Languages,
     Study,
+    Studies,
+    StudyPicker,
+    Notepad,
+    Plans,
+    Plan,
     Settings,
     Help,
 }
@@ -71,6 +81,8 @@ pub(crate) enum InputKind {
     TranslationFilter,
     DownloadFilter,
     LanguageFilter,
+    StudyFilter,
+    PlanStart,
 }
 
 pub(crate) struct InputPrompt {
@@ -123,6 +135,33 @@ pub(crate) struct App {
     pub language_query: String,
     pub study_selected: usize,
     pub settings_selected: usize,
+
+    pub studies: Studies,
+    pub studies_selected: usize,
+    pub studies_query: String,
+    /// A study waiting for a second delete press.
+    pub study_delete_armed: Option<u64>,
+    /// Verses waiting for a study to be picked.
+    pub study_pick: Option<Selection>,
+    pub study_pick_selected: usize,
+    pub notepad: Option<Notepad>,
+    studies_return: Screen,
+
+    pub plans: ReadingPlans,
+    /// Row of the plans screen: plans you follow, then plans to start.
+    pub plans_selected: usize,
+    /// The plan whose days are on screen.
+    pub plan_open: Option<u64>,
+    pub plan_day_selected: usize,
+    /// Restart or stop waiting for a second press.
+    pub plan_armed: Option<PlanArm>,
+    /// A day's reading opened from a plan, marked done when read.
+    pub plan_reading: Option<PlanReading>,
+    /// Built-in plan waiting for its start date.
+    pub plan_start_pick: Option<String>,
+    pub plans_return: Screen,
+    /// Fixed date for tests; the local date otherwise.
+    pub today_override: Option<Date>,
 
     pub input: Option<InputPrompt>,
     pub note_target: Option<NoteTarget>,
@@ -185,6 +224,23 @@ impl App {
             language_query: String::new(),
             study_selected: 0,
             settings_selected: 0,
+            studies: Studies::default(),
+            studies_selected: 0,
+            studies_query: String::new(),
+            study_delete_armed: None,
+            study_pick: None,
+            study_pick_selected: 0,
+            notepad: None,
+            studies_return: Screen::Reader,
+            plans: ReadingPlans::default(),
+            plans_selected: 0,
+            plan_open: None,
+            plan_day_selected: 0,
+            plan_armed: None,
+            plan_reading: None,
+            plan_start_pick: None,
+            plans_return: Screen::Reader,
+            today_override: None,
             input: None,
             note_target: None,
             pending_g: false,
@@ -559,7 +615,7 @@ impl App {
         }
     }
 
-    fn clear_search(&mut self) {
+    pub(crate) fn clear_search(&mut self) {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_index = 0;
@@ -567,6 +623,8 @@ impl App {
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            // Never lose an open study on the way out.
+            self.store_notepad();
             self.quit = true;
             return;
         }
@@ -575,6 +633,11 @@ impl App {
 
         if self.input.is_some() {
             self.handle_input_key(key);
+            return;
+        }
+
+        if self.screen == Screen::Notepad {
+            self.handle_notepad_key(key);
             return;
         }
 
@@ -601,6 +664,7 @@ impl App {
 
         if self.screen == Screen::Reader {
             self.handle_reader_key(key);
+            self.track_plan_reading();
         } else {
             self.handle_screen_key(key);
         }
@@ -619,6 +683,9 @@ impl App {
             KeyCode::Char('t') => self.open_translations(Screen::Reader),
             KeyCode::Char('T') => self.open_themes(Screen::Reader),
             KeyCode::Char('D') => self.open_download(Screen::Reader),
+            KeyCode::Char('a') => self.open_add_to_study(),
+            KeyCode::Char('s') => self.open_studies(Screen::Reader),
+            KeyCode::Char('p') => self.open_plans(Screen::Reader),
             KeyCode::Char('S') => {
                 self.screen = Screen::Study;
                 self.study_selected = 0;
@@ -637,7 +704,11 @@ impl App {
             KeyCode::Char('n') => self.next_match(true),
             KeyCode::Char('N') => self.next_match(false),
             KeyCode::Char('[') => self.previous_chapter(),
-            KeyCode::Char(']') => self.next_chapter(),
+            KeyCode::Char(']') => {
+                if !self.next_plan_chapter() {
+                    self.next_chapter();
+                }
+            }
             KeyCode::Char('h') | KeyCode::Left => self.focus = self.focus.previous(),
             KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => self.focus = self.focus.next(),
             KeyCode::BackTab => self.focus = self.focus.previous(),
@@ -663,6 +734,16 @@ impl App {
             return;
         }
 
+        // Deleting a study takes two presses in a row.
+        if !matches!(key.code, KeyCode::Char('x') | KeyCode::Delete) {
+            self.study_delete_armed = None;
+        }
+
+        if self.screen == Screen::Plan && self.handle_plan_key(key) {
+            return;
+        }
+        self.plan_armed = None;
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.close_screen(),
             KeyCode::Char('j') | KeyCode::Down => self.move_screen_selection(1),
@@ -680,6 +761,14 @@ impl App {
                 self.open_download(Screen::Translations);
             }
             KeyCode::Char('x') if self.screen == Screen::Study => self.remove_selected_bookmark(),
+            KeyCode::Char('x') | KeyCode::Delete if self.screen == Screen::Studies => {
+                self.delete_selected_study();
+            }
+            KeyCode::Char('n') if self.screen == Screen::Studies => self.new_study(),
+            KeyCode::Char('n') if self.screen == Screen::StudyPicker => {
+                self.study_pick_selected = 0;
+                self.apply_study_pick();
+            }
             KeyCode::Char('M') if self.screen == Screen::Study => self.note_selected_bookmark(),
             _ => {}
         }
@@ -691,7 +780,20 @@ impl App {
             Screen::Translations => self.translation_return,
             Screen::Download => self.download_return,
             Screen::Languages => Screen::Download,
-            Screen::Study | Screen::Settings | Screen::Help | Screen::Reader => Screen::Reader,
+            Screen::Studies => self.studies_return,
+            Screen::Plans => self.plans_return,
+            Screen::Plan => {
+                self.plan_open = None;
+                self.open_plans(self.plans_return);
+                Screen::Plans
+            }
+            Screen::StudyPicker => {
+                self.study_pick = None;
+                Screen::Reader
+            }
+            Screen::Study | Screen::Notepad | Screen::Settings | Screen::Help | Screen::Reader => {
+                Screen::Reader
+            }
         };
     }
 
@@ -702,6 +804,10 @@ impl App {
             Screen::Download => self.start_download(false),
             Screen::Languages => self.apply_language(),
             Screen::Study => self.jump_to_selected_bookmark(),
+            Screen::Studies => self.open_selected_study(),
+            Screen::StudyPicker => self.apply_study_pick(),
+            Screen::Plans => self.activate_plan_row(),
+            Screen::Plan | Screen::Notepad => {}
             Screen::Settings => self.activate_setting(),
             Screen::Help => self.screen = Screen::Reader,
             Screen::Reader => {}
@@ -752,8 +858,10 @@ impl App {
                 self.screen = Screen::Study;
                 self.study_selected = 0;
             }
-            5 => self.message = Some(format!("Translations: {}", user_data_dir().display())),
-            6 => self.screen = Screen::Help,
+            5 => self.open_studies(Screen::Settings),
+            6 => self.open_plans(Screen::Settings),
+            7 => self.message = Some(format!("Translations: {}", user_data_dir().display())),
+            8 => self.screen = Screen::Help,
             _ => {}
         }
     }
@@ -771,6 +879,10 @@ impl App {
             Screen::Languages => {
                 let value = self.language_query.clone();
                 self.open_input(InputKind::LanguageFilter, "Search languages", value);
+            }
+            Screen::Studies => {
+                let value = self.studies_query.clone();
+                self.open_input(InputKind::StudyFilter, "Search studies, or #tag", value);
             }
             _ => {}
         }
@@ -862,10 +974,15 @@ impl App {
                 self.language_query = prompt.value.trim().to_string();
                 self.language_selected = 0;
             }
+            InputKind::StudyFilter => {
+                self.studies_query = prompt.value.trim().to_string();
+                self.studies_selected = 0;
+            }
+            InputKind::PlanStart => self.commit_plan_start(&prompt.value),
         }
     }
 
-    fn open_input(&mut self, kind: InputKind, label: impl Into<String>, value: String) {
+    pub(crate) fn open_input(&mut self, kind: InputKind, label: impl Into<String>, value: String) {
         self.input = Some(InputPrompt {
             kind,
             label: label.into(),
@@ -1350,8 +1467,12 @@ impl App {
             Screen::Download => self.filtered_remote().len(),
             Screen::Languages => self.language_options().len(),
             Screen::Study => self.bookmarks.len(),
+            Screen::Studies => self.filtered_studies().len(),
+            Screen::StudyPicker => self.studies.len() + 1,
+            Screen::Plans => self.plan_rows().len(),
+            Screen::Plan => self.plan_day_count(),
             Screen::Settings => SETTINGS_ROWS,
-            Screen::Reader | Screen::Help => 0,
+            Screen::Reader | Screen::Help | Screen::Notepad => 0,
         }
     }
 
@@ -1362,8 +1483,12 @@ impl App {
             Screen::Download => self.download_selected,
             Screen::Languages => self.language_selected,
             Screen::Study => self.study_selected,
+            Screen::Studies => self.studies_selected,
+            Screen::StudyPicker => self.study_pick_selected,
+            Screen::Plans => self.plans_selected,
+            Screen::Plan => self.plan_day_selected,
             Screen::Settings => self.settings_selected,
-            Screen::Reader | Screen::Help => 0,
+            Screen::Reader | Screen::Help | Screen::Notepad => 0,
         }
     }
 
@@ -1377,8 +1502,366 @@ impl App {
             Screen::Download => self.download_selected = value,
             Screen::Languages => self.language_selected = value,
             Screen::Study => self.study_selected = value,
+            Screen::Studies => self.studies_selected = value,
+            Screen::StudyPicker => self.study_pick_selected = value,
+            Screen::Plans => self.plans_selected = value,
+            Screen::Plan => self.plan_day_selected = value,
             Screen::Settings => self.settings_selected = value.min(SETTINGS_ROWS - 1),
-            Screen::Reader | Screen::Help => {}
+            Screen::Reader | Screen::Help | Screen::Notepad => {}
+        }
+    }
+
+    // --- studies ---
+
+    pub(crate) fn filtered_studies(&self) -> Vec<&Study> {
+        self.studies.filtered(&self.studies_query)
+    }
+
+    /// Studies holding verse `index` of the open chapter, for the marker.
+    pub(crate) fn studies_for_verse(&self, index: usize) -> Vec<&Study> {
+        let (Some(translation), Some(chapter)) = (self.translation(), self.chapter()) else {
+            return Vec::new();
+        };
+        self.studies.for_passage(
+            translation,
+            self.book_index,
+            chapter.number,
+            index as u32 + 1,
+        )
+    }
+
+    /// Studies the picker lists after its "New study" row.
+    pub(crate) fn study_pick_ids(&self) -> Vec<u64> {
+        self.studies
+            .filtered("")
+            .iter()
+            .map(|study| study.id)
+            .collect()
+    }
+
+    fn save_studies(&mut self) {
+        // Tests must never overwrite the reader's own studies file.
+        if cfg!(test) {
+            return;
+        }
+        if let Err(error) = self.studies.save() {
+            self.message = Some(format!("Could not save studies: {error}"));
+        }
+    }
+
+    fn study_title(&self, id: u64) -> String {
+        self.studies
+            .get(id)
+            .map(|study| study.display_title().to_string())
+            .unwrap_or_default()
+    }
+
+    fn clamp_studies_selection(&mut self) {
+        let count = self.filtered_studies().len();
+        self.studies_selected = self.studies_selected.min(count.saturating_sub(1));
+    }
+
+    pub(crate) fn open_studies(&mut self, from: Screen) {
+        self.studies_return = from;
+        self.study_delete_armed = None;
+        self.clamp_studies_selection();
+        self.screen = Screen::Studies;
+    }
+
+    /// Start an empty study and open it on the title.
+    fn new_study(&mut self) {
+        let id = self.studies.create("");
+        self.open_notepad(id, true);
+    }
+
+    fn open_selected_study(&mut self) {
+        let id = self
+            .filtered_studies()
+            .get(self.studies_selected)
+            .map(|study| study.id);
+        match id {
+            Some(id) => self.open_notepad(id, false),
+            None => self.new_study(),
+        }
+    }
+
+    /// Open a study's notepad; Esc comes back to the current screen.
+    fn open_notepad(&mut self, id: u64, focus_title: bool) {
+        let Some(study) = self.studies.get(id) else {
+            return;
+        };
+        self.notepad = Some(Notepad {
+            id,
+            title: study.title.clone(),
+            body: Editor::new(&study.body),
+            focus: if focus_title {
+                NotepadFocus::Title
+            } else {
+                NotepadFocus::Body
+            },
+            verse_selected: 0,
+            scroll: 0,
+            came_from: self.screen,
+        });
+        self.study_delete_armed = None;
+        self.screen = Screen::Notepad;
+    }
+
+    /// Write the open notepad back to its study and save. A study left
+    /// blank is dropped; its id is returned only when it was kept.
+    pub(crate) fn store_notepad(&mut self) -> Option<u64> {
+        let (id, title, body) = {
+            let notepad = self.notepad.as_ref()?;
+            (notepad.id, notepad.title.clone(), notepad.body.text())
+        };
+        self.studies.update(id, &title, &body);
+        let kept = !self.studies.remove_if_blank(id);
+        self.save_studies();
+        kept.then_some(id)
+    }
+
+    fn close_notepad(&mut self) {
+        let kept = self.store_notepad();
+        self.screen = self
+            .notepad
+            .take()
+            .map(|notepad| notepad.came_from)
+            .unwrap_or(Screen::Reader);
+        self.clamp_studies_selection();
+        self.message = Some(match kept {
+            Some(id) => format!("Saved study “{}”", self.study_title(id)),
+            None => String::from("Empty study discarded"),
+        });
+    }
+
+    fn handle_notepad_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.close_notepad();
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('s')
+                && let Some(id) = self.store_notepad()
+            {
+                self.message = Some(format!("Saved “{}”", self.study_title(id)));
+            }
+            return;
+        }
+        let Some(id) = self.notepad.as_ref().map(|notepad| notepad.id) else {
+            return;
+        };
+        let verse_count = self.studies.get(id).map_or(0, |study| study.verses.len());
+        let typing = !key.modifiers.contains(KeyModifiers::ALT);
+
+        enum Action {
+            Jump(usize),
+            Remove(usize),
+        }
+        let mut action = None;
+        {
+            let Some(notepad) = self.notepad.as_mut() else {
+                return;
+            };
+            let next_focus = |focus: NotepadFocus, forward: bool| match (focus, forward) {
+                (NotepadFocus::Title, true) => NotepadFocus::Body,
+                (NotepadFocus::Body, true) if verse_count > 0 => NotepadFocus::Verses,
+                (NotepadFocus::Body, true) => NotepadFocus::Title,
+                (NotepadFocus::Verses, true) => NotepadFocus::Title,
+                (NotepadFocus::Title, false) if verse_count > 0 => NotepadFocus::Verses,
+                (NotepadFocus::Title, false) => NotepadFocus::Body,
+                (NotepadFocus::Body, false) => NotepadFocus::Title,
+                (NotepadFocus::Verses, false) => NotepadFocus::Body,
+            };
+            match key.code {
+                KeyCode::Tab => notepad.focus = next_focus(notepad.focus, true),
+                KeyCode::BackTab => notepad.focus = next_focus(notepad.focus, false),
+                _ => match notepad.focus {
+                    NotepadFocus::Title => match key.code {
+                        KeyCode::Enter | KeyCode::Down => notepad.focus = NotepadFocus::Body,
+                        KeyCode::Backspace => {
+                            notepad.title.pop();
+                        }
+                        KeyCode::Char(character) if typing => notepad.title.push(character),
+                        _ => {}
+                    },
+                    NotepadFocus::Body => {
+                        let body = &mut notepad.body;
+                        match key.code {
+                            KeyCode::Enter => body.newline(),
+                            KeyCode::Backspace => body.backspace(),
+                            KeyCode::Delete => body.delete(),
+                            KeyCode::Left => body.left(),
+                            KeyCode::Right => body.right(),
+                            KeyCode::Home => body.home(),
+                            KeyCode::End => body.end(),
+                            KeyCode::Up => {
+                                let rows = body.rows(body.width);
+                                if body.cursor_row(&rows) == 0 {
+                                    notepad.focus = NotepadFocus::Title;
+                                } else {
+                                    body.vertical(-1);
+                                }
+                            }
+                            KeyCode::Down => {
+                                let rows = body.rows(body.width);
+                                if body.cursor_row(&rows) + 1 >= rows.len() && verse_count > 0 {
+                                    notepad.focus = NotepadFocus::Verses;
+                                } else {
+                                    body.vertical(1);
+                                }
+                            }
+                            KeyCode::PageUp => body.vertical(-10),
+                            KeyCode::PageDown => body.vertical(10),
+                            KeyCode::Char(character) if typing => body.insert(character),
+                            _ => {}
+                        }
+                    }
+                    NotepadFocus::Verses => match key.code {
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            notepad.verse_selected =
+                                (notepad.verse_selected + 1).min(verse_count.saturating_sub(1));
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            if notepad.verse_selected == 0 {
+                                notepad.focus = NotepadFocus::Body;
+                            } else {
+                                notepad.verse_selected -= 1;
+                            }
+                        }
+                        KeyCode::Enter => action = Some(Action::Jump(notepad.verse_selected)),
+                        KeyCode::Char('x') | KeyCode::Delete => {
+                            action = Some(Action::Remove(notepad.verse_selected));
+                        }
+                        _ => {}
+                    },
+                },
+            }
+        }
+
+        match action {
+            Some(Action::Jump(index)) => self.jump_to_study_verse(id, index),
+            Some(Action::Remove(index)) => {
+                if let Some(verse) = self.studies.remove_verse(id, index) {
+                    self.save_studies();
+                    self.message = Some(format!("Removed {} from the study", verse.reference()));
+                }
+                let left = self.studies.get(id).map_or(0, |study| study.verses.len());
+                if let Some(notepad) = self.notepad.as_mut() {
+                    notepad.verse_selected = notepad.verse_selected.min(left.saturating_sub(1));
+                    if left == 0 {
+                        notepad.focus = NotepadFocus::Body;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Close the notepad and read one of the study's verses.
+    fn jump_to_study_verse(&mut self, id: u64, index: usize) {
+        let Some(verse) = self
+            .studies
+            .get(id)
+            .and_then(|study| study.verses.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.close_notepad();
+        let found = self.translation().and_then(|translation| {
+            let book_id = (!verse.book_id.is_empty()).then_some(verse.book_id.as_str());
+            translation.passage_indices(book_id, &verse.book, verse.chapter)
+        });
+        let Some((book_index, chapter_index)) = found else {
+            self.message = Some(format!("{} is not in this translation", verse.reference()));
+            return;
+        };
+        self.book_index = book_index;
+        self.chapter_index = chapter_index;
+        let verses = self.chapter().map_or(0, |chapter| chapter.verses.len());
+        self.verse_index = (verse.verse as usize)
+            .saturating_sub(1)
+            .min(verses.saturating_sub(1));
+        self.focus = Focus::Verses;
+        self.screen = Screen::Reader;
+        self.scroll = 0;
+        self.clear_search();
+        self.save_position();
+        self.message = Some(format!("Reading {}", verse.reference()));
+    }
+
+    /// The first press asks, a second press in a row deletes.
+    fn delete_selected_study(&mut self) {
+        let Some(id) = self
+            .filtered_studies()
+            .get(self.studies_selected)
+            .map(|study| study.id)
+        else {
+            return;
+        };
+        let title = self.study_title(id);
+        if self.study_delete_armed != Some(id) {
+            self.study_delete_armed = Some(id);
+            self.message = Some(format!("Delete “{title}”? Press x again to delete it"));
+            return;
+        }
+        self.study_delete_armed = None;
+        if self.studies.remove(id) {
+            self.save_studies();
+            self.message = Some(format!("Deleted study “{title}”"));
+        }
+        self.clamp_studies_selection();
+    }
+
+    /// `a` in the reader: choose a study for the selected verse.
+    fn open_add_to_study(&mut self) {
+        let selection = self.translation().and_then(|translation| {
+            Selection::new(
+                translation,
+                self.book_index,
+                self.chapter_index,
+                &[self.verse_index],
+            )
+        });
+        let Some(selection) = selection else {
+            self.message = Some(String::from("No verse selected"));
+            return;
+        };
+        self.study_pick = Some(selection);
+        self.study_pick_selected = 0;
+        self.screen = Screen::StudyPicker;
+    }
+
+    fn apply_study_pick(&mut self) {
+        let ids = self.study_pick_ids();
+        let selected = self.study_pick_selected;
+        let Some(selection) = self.study_pick.take() else {
+            self.screen = Screen::Reader;
+            return;
+        };
+        self.screen = Screen::Reader;
+        let (id, is_new) = if selected == 0 {
+            (self.studies.create(""), true)
+        } else if let Some(id) = ids.get(selected - 1) {
+            (*id, false)
+        } else {
+            return;
+        };
+        let added = self
+            .studies
+            .add_verses(id, &selection.verses, selection.quote.as_deref());
+        self.save_studies();
+        let label = selection.label;
+        if is_new {
+            self.open_notepad(id, true);
+            self.message = Some(format!("Added {label} to a new study · type a title"));
+        } else {
+            let title = self.study_title(id);
+            self.message = Some(if added == 0 {
+                format!("{label} is already in “{title}”")
+            } else {
+                format!("Added {label} to “{title}” · s opens your studies")
+            });
         }
     }
 
@@ -1393,7 +1876,7 @@ impl App {
     }
 }
 
-const SETTINGS_ROWS: usize = 7;
+const SETTINGS_ROWS: usize = 9;
 
 pub(crate) fn step(index: usize, delta: isize, count: usize) -> usize {
     if count == 0 {
@@ -1454,12 +1937,203 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn kjv_app() -> App {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut library = Library::new();
+        library.add(oma_bible_core::bundle::translation().expect("built-in KJV"));
+        let mut app = App::new(
+            library,
+            ThemeCatalog::fallback_only(),
+            Settings::default(),
+            Bookmarks::default(),
+            sender,
+            receiver,
+        );
+        app.today_override = Date::parse("2026-11-28");
+        app
+    }
+
+    #[test]
+    fn a_plan_is_started_read_and_marked_done_by_reading_to_the_end() {
+        let mut app = kjv_app();
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.screen, Screen::Plans);
+        assert_eq!(app.plan_rows().len(), 5);
+
+        // The last plan offered is the Gospels in 30 days; start it today.
+        app.handle_key(key(KeyCode::Char('G')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.input.as_ref().map(|prompt| prompt.value.as_str()),
+            Some("2026-11-28")
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Plan);
+        let id = app.plan_open.unwrap();
+        assert_eq!(app.plans.get(id).unwrap().plan, "gospels-30");
+
+        // Day 1 is Matthew 1–5: open it, read each chapter to the end.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Reader);
+        assert_eq!(app.current_reference().unwrap().1, "Matthew");
+        app.handle_key(key(KeyCode::Char('G')));
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Char(']')));
+        }
+        assert_eq!(app.chapter().unwrap().number, 5);
+        assert!(!app.plans.get(id).unwrap().is_done(1));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert!(app.plans.get(id).unwrap().is_done(1));
+        assert!(app.plan_reading.is_none());
+
+        // Back on the plan, Space marks the next day; R and X need two presses.
+        app.open_plans(Screen::Reader);
+        assert_eq!(app.plan_rows()[0], crate::plans::PlanRow::Active(id));
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.plan_day_selected, 1);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.plans.get(id).unwrap().is_done(2));
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.plans.get(id).unwrap().done.len(), 2);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert!(app.plans.get(id).unwrap().done.is_empty());
+        app.handle_key(key(KeyCode::Char('X')));
+        app.handle_key(key(KeyCode::Char('X')));
+        assert!(app.plans.is_empty());
+        assert_eq!(app.screen, Screen::Plans);
+    }
+
+    #[test]
+    fn plan_screens_draw_progress_and_days() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = kjv_app();
+        let id = app
+            .plans
+            .start("bible-year", Date::parse("2026-11-20").unwrap());
+        app.plans.mark(id, 1, Date::parse("2026-11-27").unwrap());
+        app.plans.mark(id, 2, Date::parse("2026-11-28").unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let text = |terminal: &Terminal<TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+
+        app.open_plans(Screen::Reader);
+        terminal
+            .draw(|frame| crate::render::ui(frame, &mut app))
+            .unwrap();
+        let screen = text(&terminal);
+        assert!(screen.contains("Bible in a year"));
+        assert!(screen.contains("Day 9 of 365 · 0% · 6 days behind · 2-day streak"));
+        assert!(screen.contains("Gospels in 30 days"));
+
+        app.handle_key(key(KeyCode::Enter));
+        terminal
+            .draw(|frame| crate::render::ui(frame, &mut app))
+            .unwrap();
+        let screen = text(&terminal);
+        assert!(screen.contains("Genesis 7–10"));
+        assert!(screen.contains("behind"));
+    }
+
+    #[test]
+    fn plan_start_dates_accept_words_and_reject_nonsense() {
+        let app = kjv_app();
+        let today = Date::parse("2026-11-28").unwrap();
+        assert_eq!(app.parse_start("today"), Some(today));
+        assert_eq!(app.parse_start(" Tomorrow "), Some(today.add_days(1)));
+        assert_eq!(app.parse_start("2026-12-01"), Date::parse("2026-12-01"));
+        assert_eq!(app.parse_start("next week"), None);
+    }
+
     #[test]
     fn step_clamps_at_both_ends() {
         assert_eq!(step(0, -1, 3), 0);
         assert_eq!(step(2, 1, 3), 2);
         assert_eq!(step(1, 1, 3), 2);
         assert_eq!(step(0, -1, 0), 0);
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for character in text.chars() {
+            let code = if character == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(character)
+            };
+            app.handle_key(key(code));
+        }
+    }
+
+    #[test]
+    fn a_adds_the_verse_to_a_new_study_and_opens_its_notepad() {
+        let mut app = sample_app();
+        app.verse_index = 1;
+
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.screen, Screen::StudyPicker);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Notepad);
+        assert_eq!(app.notepad.as_ref().unwrap().focus, NotepadFocus::Title);
+
+        // Title, Enter to the text, then a #tag.
+        type_text(&mut app, "Beginnings\nOn #creation");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.screen, Screen::Reader);
+
+        let study = &app.studies.items()[0];
+        assert_eq!(study.title, "Beginnings");
+        assert!(study.body.starts_with("> “two” — Genesis 1:2"));
+        assert!(study.body.ends_with("On #creation"));
+        assert_eq!(study.tags(), ["creation"]);
+        assert_eq!(app.studies_for_verse(1).len(), 1);
+        assert!(app.studies_for_verse(0).is_empty());
+
+        // Adding the same verse again changes nothing.
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.studies.items()[0].verses.len(), 1);
+        assert!(app.message.as_deref().unwrap().contains("already in"));
+    }
+
+    #[test]
+    fn an_empty_new_study_is_discarded_and_delete_takes_two_presses() {
+        let mut app = sample_app();
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.screen, Screen::Studies);
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.studies.is_empty());
+        assert_eq!(app.screen, Screen::Studies);
+
+        app.handle_key(key(KeyCode::Char('n')));
+        type_text(&mut app, "Keep");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.studies.len(), 1);
+
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.studies.len(), 1);
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(app.studies.is_empty());
+    }
+
+    #[test]
+    fn studies_are_filtered_by_tag() {
+        let mut app = sample_app();
+        let grace = app.studies.create("Grace");
+        app.studies.update(grace, "Grace", "#grace");
+        app.studies.create("Other");
+        app.studies_query = String::from("#gra");
+        assert_eq!(app.filtered_studies().len(), 1);
+        assert_eq!(app.filtered_studies()[0].id, grace);
     }
 
     #[test]

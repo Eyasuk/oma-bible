@@ -63,6 +63,41 @@ impl Chapter {
     pub fn verse_count(&self) -> usize {
         self.verses.len()
     }
+
+    /// Verses (0-based indices) quoted as `> “text” — Book 3:16-18`. Empty
+    /// verses are skipped; scattered verses are listed as `3:1,5`.
+    pub fn quote(&self, book: &str, indices: &[usize]) -> Option<String> {
+        let mut indices: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|index| {
+                self.verses
+                    .get(*index)
+                    .is_some_and(|verse| !verse.trim().is_empty())
+            })
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let (first, last) = (*indices.first()?, *indices.last()?);
+        let text = indices
+            .iter()
+            .map(|index| self.verses[*index].trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let contiguous = last - first + 1 == indices.len();
+        let verses = if first == last {
+            (first + 1).to_string()
+        } else if contiguous {
+            format!("{}-{}", first + 1, last + 1)
+        } else {
+            indices
+                .iter()
+                .map(|index| (index + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        Some(format!("> “{text}” — {book} {}:{verses}", self.number))
+    }
 }
 
 #[cfg(test)]
@@ -81,6 +116,29 @@ mod tests {
         assert_eq!(chapter.verse(2), Some("two"));
         assert_eq!(chapter.verse(0), None);
         assert_eq!(chapter.verse(3), None);
+    }
+
+    #[test]
+    fn quotes_single_ranged_and_scattered_verses() {
+        let chapter = Chapter::new(
+            3,
+            vec![
+                String::from(" a "),
+                String::new(),
+                String::from("c"),
+                String::from("d"),
+            ],
+        );
+        assert_eq!(chapter.quote("John", &[0]).unwrap(), "> “a” — John 3:1");
+        assert_eq!(
+            chapter.quote("John", &[3, 2]).unwrap(),
+            "> “c d” — John 3:3-4"
+        );
+        assert_eq!(
+            chapter.quote("John", &[0, 2]).unwrap(),
+            "> “a c” — John 3:1,3"
+        );
+        assert!(chapter.quote("John", &[1]).is_none());
     }
 
     #[test]

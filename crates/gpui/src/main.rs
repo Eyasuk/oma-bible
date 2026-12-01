@@ -5,6 +5,7 @@ mod app;
 mod chrome;
 mod explore;
 mod marker;
+mod plans;
 mod reader;
 mod rtl;
 mod theme;

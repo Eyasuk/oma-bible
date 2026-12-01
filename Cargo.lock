@@ -4648,7 +4648,7 @@ dependencies = [
 
 [[package]]
 name = "oma-bible-bundle"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "oma-bible-core",
  "reqwest",
@@ -4657,8 +4657,9 @@ dependencies = [
 
 [[package]]
 name = "oma-bible-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
+ "chrono",
  "flate2",
  "reqwest",
  "serde",
@@ -4668,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "oma-bible-gpui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "oma-bible-core",
@@ -4676,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "oma-bible-tui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "crossterm",
  "oma-bible-core",

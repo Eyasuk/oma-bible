@@ -598,6 +598,26 @@ impl Notes {
     }
 }
 
+/// Civil date from a Unix timestamp, without pulling in a date crate:
+/// `9 Nov 2026`.
+pub fn format_date(seconds: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (seconds / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + if month <= 2 { 1 } else { 0 };
+    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
+}
+
 pub fn settings_path() -> PathBuf {
     crate::config_dir().join("settings.json")
 }
@@ -614,14 +634,14 @@ pub fn notes_path() -> PathBuf {
     crate::state_dir().join("notes.json")
 }
 
-fn now_seconds() -> u64 {
+pub(crate) fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -646,6 +666,12 @@ mod tests {
             std::process::id(),
             id
         ))
+    }
+
+    #[test]
+    fn dates_are_civil_days() {
+        assert_eq!(format_date(0), "1 Jan 1970");
+        assert_eq!(format_date(1_795_251_000), "21 Nov 2026");
     }
 
     #[test]
