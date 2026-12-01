@@ -1,16 +1,16 @@
 pkgbase = oma-bible-bin
 	pkgdesc = Quiet, native Bible reader with study tools
-	pkgver = 0.1.2
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/Eyasuk/oma-bible
 	arch = x86_64
 	license = MIT
 	options = !strip
 	options = !debug
-	source = https://github.com/Eyasuk/oma-bible/releases/download/v0.1.2/oma-bible-0.1.2-x86_64-linux.tar.gz
-	source = https://github.com/Eyasuk/oma-bible/releases/download/v0.1.2/oma-bible-tui-0.1.2-x86_64-linux.tar.gz
-	sha256sums = 5d0f6411507ae6ce8a98b50910e2474a6d2b54b49d70e623d551da5a99c9c9ec
-	sha256sums = 477d44bab021d78a289c394404ca0b4477a31c244cfe65206a432290468f115c
+	source = https://github.com/Eyasuk/oma-bible/releases/download/v0.2.0/oma-bible-0.2.0-x86_64-linux.tar.gz
+	source = https://github.com/Eyasuk/oma-bible/releases/download/v0.2.0/oma-bible-tui-0.2.0-x86_64-linux.tar.gz
+	sha256sums = 3a63502ed849131ae4421f7e909cf0fc6ee296e5d3d201d3279682377cf640df
+	sha256sums = 44893f8a66cf4a62db1af5a4c3e5d858145d876888fd56015f7211442e99cf2d
 
 pkgname = oma-bible-bin
 	pkgdesc = Quiet, native Bible reader with study tools (desktop app)

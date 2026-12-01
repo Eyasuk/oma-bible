@@ -38,8 +38,8 @@ settings when both are installed.
 | `oma-bible-tui-<version>-x86_64-linux.tar.gz` | `oma-bible-tui` | The terminal app |
 
 ```bash
-tar -xzf oma-bible-0.1.2-x86_64-linux.tar.gz
-cd oma-bible-0.1.2-x86_64-linux
+tar -xzf oma-bible-0.2.0-x86_64-linux.tar.gz
+cd oma-bible-0.2.0-x86_64-linux
 ./install.sh
 ```
 
