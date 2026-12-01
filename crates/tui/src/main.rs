@@ -18,6 +18,7 @@ use ratatui::DefaultTerminal;
 mod app;
 mod bidi;
 mod notepad;
+mod plans;
 mod render;
 
 use app::{App, Screen};
@@ -41,6 +42,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let mut app = App::new(library, themes, settings, bookmarks, worker_tx, worker_rx);
     app.studies = oma_bible_core::studies::Studies::load();
+    app.plans = oma_bible_core::plans::ReadingPlans::load();
 
     if app.library.translations().is_empty() {
         app.open_download(Screen::Reader);

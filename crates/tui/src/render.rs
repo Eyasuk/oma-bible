@@ -85,6 +85,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
 
+    if let Some(label) = app.plan_reading_label() {
+        spans.push(Span::styled(
+            format!("  ·  {label}"),
+            Style::new().fg(color(theme.accent)),
+        ));
+    }
+
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -279,13 +286,13 @@ fn visible_verse_count(starts: &[usize], scroll: usize, height: usize) -> usize 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = match app.focus {
         Focus::Books => {
-            "Books: j/k · h/l switch pane · Enter: chapters · [/] chapter · m mark · / search · s studies · ^N notepad · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
+            "Books: j/k · h/l switch pane · Enter: chapters · [/] chapter · m mark · / search · s studies · p plans · ^N notepad · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
         }
         Focus::Chapters => {
-            "Chapters: j/k · h/l switch pane · Enter: verses · [/] chapter · m mark · / search · s studies · ^N notepad · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
+            "Chapters: j/k · h/l switch pane · Enter: verses · [/] chapter · m mark · / search · s studies · p plans · ^N notepad · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
         }
         Focus::Verses => {
-            "Verses: j/k · h/l switch pane · Ctrl+d/u page · gg/G top/bottom · a add to study · i new study · ^N notepad · s studies · m mark · M note · / search · n/N next/prev · [/] chapter · S bookmarks · D add · q quit"
+            "Verses: j/k · h/l switch pane · Ctrl+d/u page · gg/G top/bottom · a add to study · i new study · p plans · ^N notepad · s studies · m mark · M note · / search · n/N next/prev · [/] chapter · S bookmarks · D add · q quit"
         }
     };
     let text = match &app.message {
@@ -344,7 +351,7 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     }
 }
 
-fn color(value: Rgb) -> Color {
+pub(crate) fn color(value: Rgb) -> Color {
     Color::Rgb(value.red, value.green, value.blue)
 }
 
@@ -367,6 +374,8 @@ fn render_screen(frame: &mut Frame, area: Rect, app: &mut App) {
         Screen::Studies => render_studies(frame, body_area, app),
         Screen::StudyPicker => render_study_picker(frame, body_area, app),
         Screen::Notepad => render_notepad(frame, body_area, app),
+        Screen::Plans => crate::plans::render_plans(frame, body_area, app),
+        Screen::Plan => crate::plans::render_plan(frame, body_area, app),
         Screen::Settings => render_settings(frame, body_area, app),
         Screen::Help => render_help(frame, body_area, app),
         Screen::Reader => {}
@@ -416,6 +425,8 @@ fn screen_title(screen: Screen) -> &'static str {
         Screen::Studies => "Studies",
         Screen::StudyPicker => "Add to study",
         Screen::Notepad => "Study",
+        Screen::Plans => "Reading plans",
+        Screen::Plan => "Reading plan",
         Screen::Settings => "Settings",
         Screen::Help => "Keyboard shortcuts",
     }
@@ -1051,7 +1062,7 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
         .unwrap_or_else(|| String::from("None"));
     let downloads = user_data_dir().display().to_string();
 
-    let rows: [(String, String); 8] = [
+    let rows: [(String, String); 9] = [
         (String::from("Theme"), app.themes.active().name.clone()),
         (
             String::from("Verse numbers"),
@@ -1075,6 +1086,13 @@ fn render_settings(frame: &mut Frame, area: Rect, app: &App) {
             match app.studies.len() {
                 1 => String::from("1 study"),
                 count => format!("{count} studies"),
+            },
+        ),
+        (
+            String::from("Reading plans"),
+            match app.plans.len() {
+                0 => String::from("Start one"),
+                count => format!("Following {count}"),
             },
         ),
         (String::from("Downloads folder"), downloads),
@@ -1127,6 +1145,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("i", "Start a new study from the verse"),
         ("Ctrl+N", "Notepad ↔ Bible: open your study, then back"),
         ("s", "Your studies (titled notepads)"),
+        ("p", "Reading plans: today's reading and progress"),
         ("S", "Bookmarks & study screen"),
         ("t", "Switch translations"),
         ("D", "Add a translation from the Bible API"),
@@ -1167,6 +1186,12 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("/ #tag", "Search titles, text and verses, or tags"),
         ("x x", "Delete the selected study"),
         ("Tab", "Notepad: title, text, verses · Esc to the Bible"),
+        ("Plans", "Reading plans"),
+        ("Enter", "Start a plan, or read the selected day"),
+        ("Space / x", "Mark the selected day done or unread"),
+        ("p · t", "Pause or resume · jump to today"),
+        ("R R · X X", "Restart from day 1 · stop the plan"),
+        ("]", "In the reader: next chapter of the day's reading"),
         ("API", "Add a translation"),
         (
             "j / k, Enter",
@@ -1178,7 +1203,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     ] {
         if matches!(
             description,
-            "Bookmarks" | "Your studies" | "Add a translation"
+            "Bookmarks" | "Your studies" | "Reading plans" | "Add a translation"
         ) {
             lines.push(Line::from(Span::styled(
                 key,
@@ -1207,7 +1232,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
 }
 
-fn render_list(
+pub(crate) fn render_list(
     frame: &mut Frame,
     area: Rect,
     theme: &oma_bible_core::theme::Theme,
@@ -1261,6 +1286,10 @@ fn render_screen_footer(frame: &mut Frame, area: Rect, app: &App) {
                 "Tab title/text/verses · write #tags · Ctrl+S save · Esc/^N Bible (a there adds a verse)"
             }
         },
+        Screen::Plans => "j/k move · Enter open a plan or start one · Esc back",
+        Screen::Plan => {
+            "j/k day · Enter read · Space/x done · t today · p pause/resume · R R restart · X X stop · Esc back"
+        }
         Screen::Settings => "j/k move · Enter open/change · Esc back",
         Screen::Help => "Esc back",
         Screen::Reader => "",

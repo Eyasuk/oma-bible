@@ -3,6 +3,7 @@ pub mod bundle;
 pub mod direction;
 pub mod fonts;
 pub mod original;
+pub mod plans;
 pub mod remote;
 pub mod storage;
 pub mod studies;

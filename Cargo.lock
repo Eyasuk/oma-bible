@@ -4659,6 +4659,7 @@ dependencies = [
 name = "oma-bible-core"
 version = "0.2.0"
 dependencies = [
+ "chrono",
  "flate2",
  "reqwest",
  "serde",
