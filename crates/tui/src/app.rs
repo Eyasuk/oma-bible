@@ -622,9 +622,10 @@ impl App {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && key.code == KeyCode::Char('c') {
             // Never lose an open study on the way out.
-            self.store_notepad();
+            self.store_notepad(true);
             self.quit = true;
             return;
         }
@@ -633,6 +634,12 @@ impl App {
 
         if self.input.is_some() {
             self.handle_input_key(key);
+            return;
+        }
+
+        // Ctrl+N flips between the open study and the Bible.
+        if control && key.code == KeyCode::Char('n') {
+            self.toggle_notepad();
             return;
         }
 
@@ -684,6 +691,8 @@ impl App {
             KeyCode::Char('T') => self.open_themes(Screen::Reader),
             KeyCode::Char('D') => self.open_download(Screen::Reader),
             KeyCode::Char('a') => self.open_add_to_study(),
+            KeyCode::Char('A') => self.pick_study_for_verse(),
+            KeyCode::Char('i') => self.new_study_from_verse(),
             KeyCode::Char('s') => self.open_studies(Screen::Reader),
             KeyCode::Char('p') => self.open_plans(Screen::Reader),
             KeyCode::Char('S') => {
@@ -1585,15 +1594,27 @@ impl App {
         }
     }
 
-    /// Open a study's notepad; Esc comes back to the current screen.
+    /// Open a study's notepad. A study already open is shown as it was;
+    /// another one is saved first (or dropped if left blank).
     fn open_notepad(&mut self, id: u64, focus_title: bool) {
+        if self.studies.get(id).is_none() {
+            return;
+        }
+        self.study_delete_armed = None;
+        if let Some(notepad) = &self.notepad {
+            if notepad.id == id {
+                self.screen = Screen::Notepad;
+                return;
+            }
+            self.store_notepad(true);
+        }
         let Some(study) = self.studies.get(id) else {
             return;
         };
         self.notepad = Some(Notepad {
             id,
             title: study.title.clone(),
-            body: Editor::new(&study.body),
+            body: Editor::new(&crate::notepad::writing_text(&study.body)),
             focus: if focus_title {
                 NotepadFocus::Title
             } else {
@@ -1601,47 +1622,66 @@ impl App {
             },
             verse_selected: 0,
             scroll: 0,
-            came_from: self.screen,
         });
-        self.study_delete_armed = None;
         self.screen = Screen::Notepad;
     }
 
-    /// Write the open notepad back to its study and save. A study left
-    /// blank is dropped; its id is returned only when it was kept.
-    pub(crate) fn store_notepad(&mut self) -> Option<u64> {
+    /// Write the open notepad back to its study and save. With
+    /// `drop_blank` a study left blank is removed; the id is returned only
+    /// when it was kept.
+    pub(crate) fn store_notepad(&mut self, drop_blank: bool) -> Option<u64> {
         let (id, title, body) = {
             let notepad = self.notepad.as_ref()?;
             (notepad.id, notepad.title.clone(), notepad.body.text())
         };
-        self.studies.update(id, &title, &body);
-        let kept = !self.studies.remove_if_blank(id);
-        self.save_studies();
-        kept.then_some(id)
+        let changed = self.studies.update(id, &title, &body);
+        let dropped = drop_blank && self.studies.remove_if_blank(id);
+        if dropped {
+            self.notepad = None;
+        }
+        if changed || dropped {
+            self.save_studies();
+        }
+        (!dropped).then_some(id)
     }
 
-    fn close_notepad(&mut self) {
-        let kept = self.store_notepad();
-        self.screen = self
-            .notepad
-            .take()
-            .map(|notepad| notepad.came_from)
-            .unwrap_or(Screen::Reader);
-        self.clamp_studies_selection();
-        self.message = Some(match kept {
-            Some(id) => format!("Saved study “{}”", self.study_title(id)),
-            None => String::from("Empty study discarded"),
-        });
+    /// Ctrl+N: from anywhere to the open study (or the one written last,
+    /// or a new one), and from the study back to the Bible.
+    fn toggle_notepad(&mut self) {
+        if self.screen == Screen::Notepad {
+            self.show_bible();
+            return;
+        }
+        let id = match &self.notepad {
+            Some(notepad) => Some(notepad.id),
+            None => self.studies.filtered("").first().map(|study| study.id),
+        };
+        match id {
+            Some(id) => self.open_notepad(id, false),
+            None => self.new_study(),
+        }
+    }
+
+    /// Leave the notepad for the Bible. The study stays open, so `a` adds
+    /// verses to it and Ctrl+N comes back.
+    fn show_bible(&mut self) {
+        if let Some(id) = self.store_notepad(false) {
+            self.message = Some(format!(
+                "a adds a verse to “{}” · Ctrl+N goes back to it",
+                self.study_title(id)
+            ));
+        }
+        self.screen = Screen::Reader;
     }
 
     fn handle_notepad_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
-            self.close_notepad();
+            self.show_bible();
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if key.code == KeyCode::Char('s')
-                && let Some(id) = self.store_notepad()
+                && let Some(id) = self.store_notepad(false)
             {
                 self.message = Some(format!("Saved “{}”", self.study_title(id)));
             }
@@ -1741,9 +1781,18 @@ impl App {
         match action {
             Some(Action::Jump(index)) => self.jump_to_study_verse(id, index),
             Some(Action::Remove(index)) => {
+                self.store_notepad(false);
                 if let Some(verse) = self.studies.remove_verse(id, index) {
                     self.save_studies();
                     self.message = Some(format!("Removed {} from the study", verse.reference()));
+                    // Its quote left the text too.
+                    let text = self
+                        .studies
+                        .get(id)
+                        .map(|study| crate::notepad::writing_text(&study.body));
+                    if let (Some(text), Some(notepad)) = (text, self.notepad.as_mut()) {
+                        notepad.body = Editor::new(&text);
+                    }
                 }
                 let left = self.studies.get(id).map_or(0, |study| study.verses.len());
                 if let Some(notepad) = self.notepad.as_mut() {
@@ -1757,7 +1806,7 @@ impl App {
         }
     }
 
-    /// Close the notepad and read one of the study's verses.
+    /// Read one of the study's verses; Ctrl+N comes back to the study.
     fn jump_to_study_verse(&mut self, id: u64, index: usize) {
         let Some(verse) = self
             .studies
@@ -1767,7 +1816,7 @@ impl App {
         else {
             return;
         };
-        self.close_notepad();
+        self.store_notepad(false);
         let found = self.translation().and_then(|translation| {
             let book_id = (!verse.book_id.is_empty()).then_some(verse.book_id.as_str());
             translation.passage_indices(book_id, &verse.book, verse.chapter)
@@ -1787,7 +1836,10 @@ impl App {
         self.scroll = 0;
         self.clear_search();
         self.save_position();
-        self.message = Some(format!("Reading {}", verse.reference()));
+        self.message = Some(format!(
+            "Reading {} · Ctrl+N goes back to the study",
+            verse.reference()
+        ));
     }
 
     /// The first press asks, a second press in a row deletes.
@@ -1810,20 +1862,89 @@ impl App {
             self.save_studies();
             self.message = Some(format!("Deleted study “{title}”"));
         }
+        if self
+            .notepad
+            .as_ref()
+            .is_some_and(|notepad| notepad.id == id)
+        {
+            self.notepad = None;
+        }
         self.clamp_studies_selection();
     }
 
-    /// `a` in the reader: choose a study for the selected verse.
-    fn open_add_to_study(&mut self) {
-        let selection = self.translation().and_then(|translation| {
+    fn verse_selection(&self) -> Option<Selection> {
+        self.translation().and_then(|translation| {
             Selection::new(
                 translation,
                 self.book_index,
                 self.chapter_index,
                 &[self.verse_index],
             )
-        });
-        let Some(selection) = selection else {
+        })
+    }
+
+    /// `a` in the reader: add the selected verse to the open study and go
+    /// to it, quoted where its cursor was; with no study open, choose one.
+    fn open_add_to_study(&mut self) {
+        if self.notepad.is_none() {
+            self.pick_study_for_verse();
+            return;
+        }
+        let Some(selection) = self.verse_selection() else {
+            self.message = Some(String::from("No verse selected"));
+            return;
+        };
+        self.add_to_open_study(selection);
+    }
+
+    /// Add verses to the study open in the notepad and show it.
+    fn add_to_open_study(&mut self, selection: Selection) {
+        let Some(id) = self.notepad.as_ref().map(|notepad| notepad.id) else {
+            return;
+        };
+        self.store_notepad(false);
+        let added = self.studies.add_verses(id, &selection.verses, None);
+        let title = self.study_title(id);
+        let label = selection.label;
+        if added == 0 {
+            self.message = Some(format!("{label} is already in “{title}”"));
+            return;
+        }
+        if let (Some(quote), Some(notepad)) = (selection.quote, self.notepad.as_mut()) {
+            let at_line_start = notepad.body.cursor().1 == 0;
+            let block = if at_line_start {
+                format!("{quote}\n\n")
+            } else {
+                format!("\n\n{quote}\n\n")
+            };
+            notepad.body.insert_text(&block);
+            notepad.focus = NotepadFocus::Body;
+        }
+        self.store_notepad(false);
+        self.save_studies();
+        self.screen = Screen::Notepad;
+        self.message = Some(format!(
+            "Added {label} · write about it, Ctrl+N goes back to the Bible"
+        ));
+    }
+
+    /// `i` in the reader: start a new study from the selected verse.
+    fn new_study_from_verse(&mut self) {
+        let Some(selection) = self.verse_selection() else {
+            self.message = Some(String::from("No verse selected"));
+            return;
+        };
+        let id = self.studies.create("");
+        self.studies
+            .add_verses(id, &selection.verses, selection.quote.as_deref());
+        self.save_studies();
+        self.open_notepad(id, true);
+        self.message = Some(format!("New study from {} · type a title", selection.label));
+    }
+
+    /// `A` in the reader: choose which study gets the selected verse.
+    fn pick_study_for_verse(&mut self) {
+        let Some(selection) = self.verse_selection() else {
             self.message = Some(String::from("No verse selected"));
             return;
         };
@@ -1840,28 +1961,17 @@ impl App {
             return;
         };
         self.screen = Screen::Reader;
-        let (id, is_new) = if selected == 0 {
-            (self.studies.create(""), true)
-        } else if let Some(id) = ids.get(selected - 1) {
-            (*id, false)
-        } else {
-            return;
-        };
-        let added = self
-            .studies
-            .add_verses(id, &selection.verses, selection.quote.as_deref());
-        self.save_studies();
-        let label = selection.label;
-        if is_new {
+        if selected == 0 {
+            let id = self.studies.create("");
+            self.studies
+                .add_verses(id, &selection.verses, selection.quote.as_deref());
+            self.save_studies();
             self.open_notepad(id, true);
-            self.message = Some(format!("Added {label} to a new study · type a title"));
-        } else {
-            let title = self.study_title(id);
-            self.message = Some(if added == 0 {
-                format!("{label} is already in “{title}”")
-            } else {
-                format!("Added {label} to “{title}” · s opens your studies")
-            });
+            self.message = Some(format!("New study from {} · type a title", selection.label));
+        } else if let Some(id) = ids.get(selected - 1) {
+            // Open that study, then add to it like `a` does.
+            self.open_notepad(*id, false);
+            self.add_to_open_study(selection);
         }
     }
 
@@ -1935,6 +2045,10 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(character: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
     }
 
     fn kjv_app() -> App {
@@ -2090,39 +2204,83 @@ mod tests {
 
         let study = &app.studies.items()[0];
         assert_eq!(study.title, "Beginnings");
-        assert!(study.body.starts_with("> “two” — Genesis 1:2"));
+        assert!(
+            study
+                .body
+                .starts_with("> “two” — Genesis 1:2\n\nOn #creation")
+        );
         assert!(study.body.ends_with("On #creation"));
         assert_eq!(study.tags(), ["creation"]);
         assert_eq!(app.studies_for_verse(1).len(), 1);
         assert!(app.studies_for_verse(0).is_empty());
 
-        // Adding the same verse again changes nothing.
+        // The study stays open in the Bible: a adds straight to it, and
+        // the same verse again changes nothing.
         app.handle_key(key(KeyCode::Char('a')));
-        app.handle_key(key(KeyCode::Char('j')));
-        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Reader);
         assert_eq!(app.studies.items()[0].verses.len(), 1);
         assert!(app.message.as_deref().unwrap().contains("already in"));
+
+        // A new verse goes straight into the note, quoted after the text.
+        app.verse_index = 2;
+        app.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(app.studies.items()[0].verses.len(), 2);
+        assert_eq!(app.screen, Screen::Notepad);
+        let text = app.notepad.as_ref().unwrap().body.text();
+        assert!(
+            text.ends_with("On #creation\n\n> “one” — Genesis 1:3\n\n"),
+            "{text:?}"
+        );
+        app.handle_key(ctrl('n'));
+        assert_eq!(app.screen, Screen::Reader);
+
+        // Taking the verse off takes its quote out of the text.
+        app.handle_key(ctrl('n'));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.notepad.as_ref().unwrap().focus, NotepadFocus::Verses);
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.studies.items()[0].verses.len(), 1);
+        assert!(!app.studies.items()[0].body.contains("Genesis 1:3"));
+        assert!(app.studies.items()[0].body.ends_with("On #creation"));
     }
 
     #[test]
-    fn an_empty_new_study_is_discarded_and_delete_takes_two_presses() {
+    fn i_starts_a_study_from_the_verse() {
+        let mut app = sample_app();
+        app.verse_index = 1;
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.screen, Screen::Notepad);
+        assert_eq!(app.notepad.as_ref().unwrap().focus, NotepadFocus::Title);
+        assert_eq!(app.studies.items()[0].verses.len(), 1);
+        assert!(app.studies.items()[0].body.contains("Genesis 1:2"));
+    }
+
+    #[test]
+    fn a_blank_study_is_dropped_when_another_opens_and_delete_takes_two_presses() {
         let mut app = sample_app();
         app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(app.screen, Screen::Studies);
         app.handle_key(key(KeyCode::Char('n')));
+        // Esc goes to the Bible and keeps the (still blank) study open.
         app.handle_key(key(KeyCode::Esc));
-        assert!(app.studies.is_empty());
-        assert_eq!(app.screen, Screen::Studies);
+        assert_eq!(app.screen, Screen::Reader);
+        assert_eq!(app.studies.len(), 1);
 
+        // A new study replaces it, and the blank one is dropped.
+        app.handle_key(key(KeyCode::Char('s')));
         app.handle_key(key(KeyCode::Char('n')));
         type_text(&mut app, "Keep");
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.studies.len(), 1);
+        assert_eq!(app.studies.items()[0].title, "Keep");
 
+        app.handle_key(key(KeyCode::Char('s')));
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.studies.len(), 1);
         app.handle_key(key(KeyCode::Char('x')));
         assert!(app.studies.is_empty());
+        assert!(app.notepad.is_none());
     }
 
     #[test]

@@ -4,7 +4,10 @@ use std::thread;
 
 use gpui_kit::assets::{AllAssets, IconName};
 use gpui_kit::base::TextSelection;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, Position, Textarea, TextareaState,
+};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -105,6 +108,8 @@ pub enum Screen {
     Languages,
     Study,
     Studies,
+    /// A study's notepad, full screen. Ctrl+N flips between it and the Bible.
+    Notepad,
     Plans,
     Plan,
     Help,
@@ -132,8 +137,8 @@ pub enum Overlay {
     NoteEditor,
     Explore,
     Wheel,
-    StudyEditor,
     StudyPicker,
+    StudyCommentary,
     PlanStart,
 }
 
@@ -197,6 +202,8 @@ pub enum StudyPick {
     },
     /// Open one of the studies that hold a verse.
     Open(Vec<u64>),
+    /// Switch to any study, or start a new one (the first row).
+    Switch,
 }
 
 pub struct OmaBibleApp {
@@ -254,6 +261,10 @@ pub struct OmaBibleApp {
     pub study_pick_selected: usize,
     /// A study waiting for a second delete press.
     pub study_delete_armed: Option<u64>,
+    /// Bumped on every notepad edit; a save runs once typing pauses.
+    study_autosave: u64,
+    /// Window height at the last render, so tall sheets fit short windows.
+    pub viewport_height: f32,
     pub plans: ReadingPlans,
     /// Row of the plans screen: plans you follow, then plans to start.
     pub plans_selected: usize,
@@ -299,7 +310,7 @@ pub struct OmaBibleApp {
 
     worker_tx: Sender<WorkerMessage>,
     worker_rx: Receiver<WorkerMessage>,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
 }
 
 impl OmaBibleApp {
@@ -391,6 +402,8 @@ impl OmaBibleApp {
             study_pick: None,
             study_pick_selected: 0,
             study_delete_armed: None,
+            study_autosave: 0,
+            viewport_height: 800.,
             plans: ReadingPlans::load(),
             plans_selected: 0,
             plan_open: None,
@@ -1149,15 +1162,12 @@ impl OmaBibleApp {
         if self.note_editor.take().is_some() {
             self.refocus = true;
         }
-        if self.study_editor.is_some() {
-            // Clicking outside the notepad keeps what was written.
-            let _ = self.store_study_editor(cx);
-            self.study_editor = None;
-            self.refocus = true;
-        }
         self.study_pick = None;
         self.plan_start = None;
         if self.overlay != Overlay::None {
+            if self.screen == Screen::Notepad {
+                self.refocus = true;
+            }
             self.overlay = Overlay::None;
             cx.notify();
         }
@@ -1396,10 +1406,13 @@ impl OmaBibleApp {
                     _ => {}
                 }
             }
-            Overlay::NoteEditor | Overlay::StudyEditor => {}
+            Overlay::NoteEditor => {}
             Overlay::StudyPicker => {
                 let count = self.study_pick_rows();
-                let adding = matches!(self.study_pick, Some(StudyPick::Add { .. }));
+                let adding = matches!(
+                    self.study_pick,
+                    Some(StudyPick::Add { .. } | StudyPick::Switch)
+                );
                 match key {
                     "escape" | "q" => self.close_overlay(cx),
                     "j" | "down" if count > 0 => {
@@ -1427,6 +1440,7 @@ impl OmaBibleApp {
                 _ => {}
             },
             Overlay::Explore => self.handle_explore_key(key, shift, cx),
+            Overlay::StudyCommentary => self.handle_study_commentary_key(key, window, cx),
             Overlay::Wheel => match key {
                 "escape" | "q" | "space" => self.close_overlay(cx),
                 // Circle the ring: clockwise and back.
@@ -1530,7 +1544,7 @@ impl OmaBibleApp {
             Screen::Studies => self.filtered_studies().len(),
             Screen::Plans => self.plan_rows().len(),
             Screen::Plan => self.plan_day_count(),
-            Screen::Help | Screen::Reader => 0,
+            Screen::Help | Screen::Reader | Screen::Notepad => 0,
         }
     }
     fn screen_selected(&self) -> usize {
@@ -1620,7 +1634,7 @@ impl OmaBibleApp {
             }
             Screen::Study => self.jump_to_selected_bookmark(cx),
             // Opening a study needs the window; Enter and clicks open it.
-            Screen::Studies => {}
+            Screen::Studies | Screen::Notepad => {}
             // The plan screens handle their own keys and clicks.
             Screen::Plans | Screen::Plan => {}
             Screen::Help => self.screen = Screen::Reader,
@@ -1818,7 +1832,9 @@ impl OmaBibleApp {
             Tool::Chapters => self.overlay == Overlay::Navigator,
             Tool::Explore => self.overlay == Overlay::Explore,
             Tool::AddToStudy => !self.studies_for_verse(self.verse_index).is_empty(),
-            Tool::Copy | Tool::Study => false,
+            Tool::Notepad => self.study_editor.is_some(),
+            Tool::Studies => self.screen == Screen::Studies,
+            Tool::Copy | Tool::NewStudy | Tool::PickStudy => false,
         }
     }
 
@@ -1831,8 +1847,11 @@ impl OmaBibleApp {
             Tool::Highlight => self.open_highlight(cx),
             Tool::Copy => self.copy_current_verse(cx),
             Tool::Explore => self.open_explore(ExploreTab::References, cx),
-            Tool::AddToStudy => self.open_add_to_study(cx),
-            Tool::Study => self.open_study(cx),
+            Tool::AddToStudy => self.open_add_to_study(window, cx),
+            Tool::NewStudy => self.new_study_from_selection(window, cx),
+            Tool::PickStudy => self.pick_study_for_selection(cx),
+            Tool::Studies => self.open_study_switcher(window, cx),
+            Tool::Notepad => self.toggle_notepad(window, cx),
             Tool::Settings => self.open_settings_sheet(cx),
             Tool::Chapters => self.open_navigator(cx),
         }
@@ -2741,15 +2760,34 @@ impl OmaBibleApp {
             return;
         }
 
-        // So does the study notepad. Esc keeps what was written.
-        if self.study_editor.is_some() {
-            let command = ctrl || ks.modifiers.platform;
+        // So does the notepad while it is on screen. Esc and Ctrl+N go to
+        // the Bible and leave the study open for adding verses.
+        let command = ctrl || ks.modifiers.platform;
+        if self.screen == Screen::Notepad {
+            if self.overlay != Overlay::None {
+                self.handle_overlay_key(key, ctrl, shift, window, cx);
+                return;
+            }
             match key {
-                "escape" => self.close_study_editor(window, cx),
-                "enter" if command => self.close_study_editor(window, cx),
+                "escape" => self.show_bible(window, cx),
+                "n" if command => self.show_bible(window, cx),
                 "s" if command => self.save_study_editor(cx),
+                "o" if command => self.open_study_switcher(window, cx),
+                "r" if command => self.open_study_commentary(window, cx),
                 _ => {}
             }
+            return;
+        }
+        if command && key == "o" && self.overlay == Overlay::None && self.input.is_none() {
+            self.open_study_switcher(window, cx);
+            return;
+        }
+        if command && key == "n" {
+            if self.input.is_some() {
+                self.cancel_input(window, cx);
+            }
+            self.close_overlay(cx);
+            self.toggle_notepad(window, cx);
             return;
         }
 
@@ -2782,6 +2820,7 @@ impl OmaBibleApp {
             // quit shortcut when nothing is selected.
             let selected = TextSelection::selected_text(window, cx);
             if selected.trim().is_empty() {
+                let _ = self.store_study_editor(true, cx);
                 cx.quit();
             } else {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
@@ -2851,7 +2890,15 @@ impl OmaBibleApp {
                     return;
                 }
                 "a" if !ctrl && !shift => {
-                    self.open_add_to_study(cx);
+                    self.open_add_to_study(window, cx);
+                    return;
+                }
+                "A" | "a" if !ctrl => {
+                    self.pick_study_for_selection(cx);
+                    return;
+                }
+                "i" if !ctrl && !shift => {
+                    self.new_study_from_selection(window, cx);
                     return;
                 }
                 _ => {
@@ -2874,6 +2921,7 @@ impl OmaBibleApp {
 
         match key {
             "q" if self.screen == Screen::Reader => {
+                let _ = self.store_study_editor(true, cx);
                 self.save_position();
                 cx.quit();
             }
@@ -2963,7 +3011,15 @@ impl OmaBibleApp {
             "S" => self.open_study(cx),
             "s" if !ctrl => self.open_studies(cx),
             "p" if self.screen == Screen::Reader && !shift && !ctrl => self.open_plans(cx),
-            "a" if self.screen == Screen::Reader && !shift && !ctrl => self.open_add_to_study(cx),
+            "a" if self.screen == Screen::Reader && !shift && !ctrl => {
+                self.open_add_to_study(window, cx)
+            }
+            "A" | "a" if self.screen == Screen::Reader && !ctrl => {
+                self.pick_study_for_selection(cx)
+            }
+            "i" if self.screen == Screen::Reader && !shift && !ctrl => {
+                self.new_study_from_selection(window, cx)
+            }
             "," => self.open_settings_sheet(cx),
             "M" if self.screen == Screen::Study => {
                 self.open_notes_for_selected_bookmark(window, cx)
@@ -3020,7 +3076,8 @@ impl OmaBibleApp {
         }
     }
 
-    /// Open a study's notepad, focusing the title (new studies) or the text.
+    /// Open a study's notepad full screen, focusing the title (new
+    /// studies) or the text. A study already open is shown as it was.
     pub fn open_study_editor(
         &mut self,
         id: u64,
@@ -3028,10 +3085,28 @@ impl OmaBibleApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.studies.get(id).is_none() {
+            return;
+        }
+        self.overlay = Overlay::None;
+        self.study_pick = None;
+        self.study_delete_armed = None;
+        if let Some(editor) = &self.study_editor {
+            if editor.id == id {
+                let focus = editor.body.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                self.screen = Screen::Notepad;
+                cx.notify();
+                return;
+            }
+            // Another study was open: keep it, or drop it if left blank.
+            let _ = self.store_study_editor(true, cx);
+        }
         let Some(study) = self.studies.get(id) else {
             return;
         };
-        let (title, body) = (study.title.clone(), study.body.clone());
+        let title = study.title.clone();
+        let body = writing_text(&study.body);
         let title = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(title)
@@ -3039,10 +3114,7 @@ impl OmaBibleApp {
         });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(12, 22)
-                .placeholder(
-                    "Write your study… #tags group studies. Press a on a verse in the reader to add it here.",
-                )
+                .placeholder("Write your study…")
                 .default_value(body)
         });
         // Enter in the title moves on to the text.
@@ -3050,30 +3122,97 @@ impl OmaBibleApp {
         cx.subscribe_in(
             &title,
             window,
-            move |_this, _state, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            move |this, _state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     let focus = body_for_enter.read(cx).focus_handle(cx);
                     window.focus(&focus, cx);
                 }
+                InputEvent::Change => this.schedule_study_save(cx),
+                _ => {}
             },
         )
         .detach();
-        let focus = if focus_title {
-            title.read(cx).focus_handle(cx)
-        } else {
-            body.read(cx).focus_handle(cx)
+        cx.subscribe(&body, |this, _state, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.schedule_study_save(cx);
+            }
+        })
+        .detach();
+        // Writing carries on at the end of the text.
+        let end = {
+            let text = body.read(cx).value();
+            let line = text.matches('\n').count() as u32;
+            let last = text.rsplit('\n').next().unwrap_or_default();
+            Position::new(line, last.encode_utf16().count() as u32)
         };
-        window.focus(&focus, cx);
-        self.study_delete_armed = None;
-        self.study_pick = None;
+        body.update(cx, |state, cx| state.set_cursor_position(end, window, cx));
+        if focus_title {
+            let focus = title.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         self.study_editor = Some(StudyEditor { id, title, body });
-        self.overlay = Overlay::StudyEditor;
+        self.screen = Screen::Notepad;
         cx.notify();
     }
 
-    /// Write the open notepad back to its study and save. A study left
-    /// blank is dropped; its id is returned only when it was kept.
-    fn store_study_editor(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+    /// Ctrl+N and the dock's notepad: from the Bible to the open study (or
+    /// the one written last, or a new one), and back.
+    pub fn toggle_notepad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Notepad {
+            self.show_bible(window, cx);
+            return;
+        }
+        let id = match &self.study_editor {
+            Some(editor) => Some(editor.id),
+            None => self.studies.filtered("").first().map(|study| study.id),
+        };
+        match id {
+            Some(id) => self.open_study_editor(id, false, window, cx),
+            None => self.new_study(window, cx),
+        }
+    }
+
+    /// Leave the notepad for the Bible. The study stays open, so `a` adds
+    /// verses to it and Ctrl+N comes back.
+    pub fn show_bible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .store_study_editor(false, cx)
+            .map(|id| self.study_title(id));
+        self.screen = Screen::Reader;
+        self.overlay = Overlay::None;
+        window.focus(&self.focus_handle, cx);
+        if let Some(title) = title {
+            self.status = format!("a adds a verse to “{title}” · Ctrl+N goes back to it").into();
+        }
+        cx.notify();
+    }
+
+    /// Save the notepad once typing pauses, so closing the window loses
+    /// nothing.
+    fn schedule_study_save(&mut self, cx: &mut Context<Self>) {
+        self.study_autosave += 1;
+        let generation = self.study_autosave;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(800))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.study_autosave == generation {
+                    let _ = this.store_study_editor(false, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Write the open notepad back to its study and save. With `drop_blank`
+    /// a study left blank is removed; the id is returned only when kept.
+    pub(crate) fn store_study_editor(
+        &mut self,
+        drop_blank: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
         let (id, title, body) = {
             let editor = self.study_editor.as_ref()?;
             (
@@ -3082,35 +3221,33 @@ impl OmaBibleApp {
                 editor.body.read(cx).value().to_string(),
             )
         };
-        self.studies.update(id, &title, &body);
-        let kept = !self.studies.remove_if_blank(id);
-        self.save_studies();
-        kept.then_some(id)
+        let changed = self.studies.update(id, &title, &body);
+        let dropped = drop_blank && self.studies.remove_if_blank(id);
+        if changed || dropped {
+            self.save_studies();
+        }
+        (!dropped).then_some(id)
     }
 
     /// Ctrl+S: save and keep writing.
     pub fn save_study_editor(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.store_study_editor(cx) {
+        if let Some(id) = self.store_study_editor(false, cx) {
             self.status = format!("Saved “{}”", self.study_title(id)).into();
         }
         cx.notify();
     }
 
-    /// Save and close the notepad.
+    /// Save and close the notepad, and show the list of studies.
     pub fn close_study_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kept = self.store_study_editor(cx);
+        let kept = self.store_study_editor(true, cx);
         self.study_editor = None;
-        self.study_delete_armed = None;
-        self.overlay = Overlay::None;
         window.focus(&self.focus_handle, cx);
         self.status = match kept {
             Some(id) => format!("Saved study “{}”", self.study_title(id)),
             None => "Empty study discarded".to_string(),
         }
         .into();
-        let count = self.filtered_studies().len();
-        self.studies_selected = self.studies_selected.min(count.saturating_sub(1));
-        cx.notify();
+        self.open_studies(cx);
     }
 
     /// The first press asks, a second press in a row deletes.
@@ -3132,8 +3269,10 @@ impl OmaBibleApp {
             .is_some_and(|editor| editor.id == id)
         {
             self.study_editor = None;
-            self.overlay = Overlay::None;
             self.refocus = true;
+            if self.screen == Screen::Notepad {
+                self.screen = Screen::Studies;
+            }
         }
         let count = self.filtered_studies().len();
         self.studies_selected = self.studies_selected.min(count.saturating_sub(1));
@@ -3150,11 +3289,29 @@ impl OmaBibleApp {
         }
     }
 
-    /// Take a verse off the study; its quoted text stays in the notepad.
-    pub fn remove_study_verse(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+    /// Take a verse off the study, and its quote out of the text.
+    pub fn remove_study_verse(
+        &mut self,
+        id: u64,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.store_study_editor(false, cx);
         if let Some(verse) = self.studies.remove_verse(id, index) {
             self.save_studies();
             self.status = format!("Removed {} from the study", verse.reference()).into();
+            let text = self.studies.get(id).map(|study| writing_text(&study.body));
+            if let (Some(text), Some(editor)) = (text, &self.study_editor)
+                && editor.id == id
+            {
+                let body = editor.body.clone();
+                body.update(cx, |state, cx| state.set_value(text, window, cx));
+                if self.screen == Screen::Notepad {
+                    let focus = body.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -3175,7 +3332,10 @@ impl OmaBibleApp {
         else {
             return;
         };
-        self.close_study_editor(window, cx);
+        // The study stays open: Ctrl+N comes back to it.
+        let _ = self.store_study_editor(false, cx);
+        self.overlay = Overlay::None;
+        window.focus(&self.focus_handle, cx);
         let found = self.translation().and_then(|translation| {
             let book_id = (!verse.book_id.is_empty()).then_some(verse.book_id.as_str());
             translation.passage_indices(book_id, &verse.book, verse.chapter)
@@ -3197,7 +3357,13 @@ impl OmaBibleApp {
         self.clear_visual();
         self.scroll_to_verse(self.verse_index);
         self.save_position();
-        self.set_status(format!("Reading {}", verse.reference()), cx);
+        self.set_status(
+            format!(
+                "Reading {} · Ctrl+N goes back to the study",
+                verse.reference()
+            ),
+            cx,
+        );
     }
 
     /// Studies holding a verse of the open chapter, most recent first.
@@ -3213,21 +3379,101 @@ impl OmaBibleApp {
         )
     }
 
-    /// The `a` tool: choose a study for the selected verses.
-    pub fn open_add_to_study(&mut self, cx: &mut Context<Self>) {
-        let selection = self.translation().and_then(|translation| {
+    /// The selected verse, or the visual range, as study verses.
+    fn study_selection(&self) -> Option<Selection> {
+        self.translation().and_then(|translation| {
             Selection::new(
                 translation,
                 self.book_index,
                 self.chapter_index,
                 &self.action_verse_indices(),
             )
-        });
+        })
+    }
+
+    /// The `a` tool: add the selected verses to the open study and go to it,
+    /// with the verses quoted where its cursor was. With no study open,
+    /// choose one.
+    pub fn open_add_to_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.study_editor.is_none() {
+            self.pick_study_for_selection(cx);
+            return;
+        }
+        let Some(selection) = self.study_selection() else {
+            self.set_status("No verse selected", cx);
+            return;
+        };
+        self.add_to_open_study(selection, window, cx);
+    }
+
+    /// Add verses to the study open in the notepad and show it.
+    fn add_to_open_study(
+        &mut self,
+        selection: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.study_editor.as_ref().map(|editor| editor.id) else {
+            return;
+        };
+        let Selection {
+            verses,
+            quote,
+            label,
+        } = selection;
+        let _ = self.store_study_editor(false, cx);
+        let added = self.studies.add_verses(id, &verses, None);
+        self.clear_visual();
+        let title = self.study_title(id);
+        if added == 0 {
+            self.set_status(format!("{label} is already in “{title}”"), cx);
+            return;
+        }
+        if let (Some(quote), Some(editor)) = (quote, &self.study_editor) {
+            let body = editor.body.clone();
+            let at_line_start = body.read(cx).cursor_position().character == 0;
+            let block = if at_line_start {
+                format!("{quote}\n\n")
+            } else {
+                format!("\n\n{quote}\n\n")
+            };
+            body.update(cx, |state, cx| state.insert(block, window, cx));
+        }
+        let _ = self.store_study_editor(false, cx);
+        self.save_studies();
+        self.open_study_editor(id, false, window, cx);
+        self.status =
+            format!("Added {label} · write about it, Ctrl+N goes back to the Bible").into();
+        cx.notify();
+    }
+
+    /// `i`: start a new study from the selected verses.
+    pub fn new_study_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Selection {
             verses,
             quote,
             label,
-        }) = selection
+        }) = self.study_selection()
+        else {
+            self.set_status("No verse selected", cx);
+            return;
+        };
+        let id = self.studies.create("");
+        self.studies.add_verses(id, &verses, quote.as_deref());
+        self.save_studies();
+        self.clear_visual();
+        self.open_study_editor(id, true, window, cx);
+        self.status = format!("New study from {label} · give it a title").into();
+        cx.notify();
+    }
+
+    /// `A`: choose which study gets the selected verses.
+    pub fn pick_study_for_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(Selection {
+            verses,
+            quote,
+            label,
+        }) = self.study_selection()
         else {
             self.set_status("No verse selected", cx);
             return;
@@ -3239,6 +3485,19 @@ impl OmaBibleApp {
         });
         self.study_pick_selected = 0;
         self.overlay = Overlay::StudyPicker;
+        cx.notify();
+    }
+
+    /// Ctrl+O and the wheel: a quick list of every study to switch to.
+    pub fn open_study_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.store_study_editor(false, cx);
+        self.study_pick = Some(StudyPick::Switch);
+        let open = self.study_editor.as_ref().map(|editor| editor.id);
+        self.study_pick_selected = open
+            .and_then(|id| self.study_pick_ids().iter().position(|other| *other == id))
+            .map_or(0, |index| index + 1);
+        self.overlay = Overlay::StudyPicker;
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -3264,7 +3523,7 @@ impl OmaBibleApp {
     /// Studies the picker lists (after its "New study" row when adding).
     pub fn study_pick_ids(&self) -> Vec<u64> {
         match &self.study_pick {
-            Some(StudyPick::Add { .. }) => self
+            Some(StudyPick::Add { .. } | StudyPick::Switch) => self
                 .studies
                 .filtered("")
                 .iter()
@@ -3276,7 +3535,10 @@ impl OmaBibleApp {
     }
 
     fn study_pick_rows(&self) -> usize {
-        let new_row = usize::from(matches!(self.study_pick, Some(StudyPick::Add { .. })));
+        let new_row = usize::from(matches!(
+            self.study_pick,
+            Some(StudyPick::Add { .. } | StudyPick::Switch)
+        ));
         self.study_pick_ids().len() + new_row
     }
 
@@ -3286,41 +3548,44 @@ impl OmaBibleApp {
         let Some(pick) = self.study_pick.take() else {
             return;
         };
+        self.overlay = Overlay::None;
         match pick {
             StudyPick::Open(_) => match ids.get(selected) {
                 Some(id) => self.open_study_editor(*id, false, window, cx),
                 None => self.close_overlay(cx),
+            },
+            StudyPick::Switch => match selected.checked_sub(1).and_then(|index| ids.get(index)) {
+                Some(id) => self.open_study_editor(*id, false, window, cx),
+                None => self.new_study(window, cx),
             },
             StudyPick::Add {
                 verses,
                 quote,
                 label,
             } => {
-                let (id, is_new) = if selected == 0 {
-                    (self.studies.create(""), true)
+                if selected == 0 {
+                    let id = self.studies.create("");
+                    self.studies.add_verses(id, &verses, quote.as_deref());
+                    self.save_studies();
+                    self.clear_visual();
+                    self.open_study_editor(id, true, window, cx);
+                    self.status = format!("New study from {label} · give it a title").into();
+                    cx.notify();
                 } else if let Some(id) = ids.get(selected - 1) {
-                    (*id, false)
+                    // Open that study, then add to it like `a` does.
+                    self.open_study_editor(*id, false, window, cx);
+                    self.add_to_open_study(
+                        Selection {
+                            verses,
+                            quote,
+                            label,
+                        },
+                        window,
+                        cx,
+                    );
                 } else {
                     self.close_overlay(cx);
-                    return;
-                };
-                let added = self.studies.add_verses(id, &verses, quote.as_deref());
-                self.save_studies();
-                self.clear_visual();
-                if is_new {
-                    self.open_study_editor(id, true, window, cx);
-                    self.status = format!("Added {label} to a new study · give it a title").into();
-                } else {
-                    self.overlay = Overlay::None;
-                    let title = self.study_title(id);
-                    self.status = if added == 0 {
-                        format!("{label} is already in “{title}”")
-                    } else {
-                        format!("Added {label} to “{title}” · s opens your studies")
-                    }
-                    .into();
                 }
-                cx.notify();
             }
         }
     }
@@ -3335,10 +3600,20 @@ impl OmaBibleApp {
             Screen::Languages => "Languages",
             Screen::Study => "Study & Bookmarks",
             Screen::Studies => "Studies",
+            Screen::Notepad => "Notepad",
             Screen::Plans => "Reading plans",
             Screen::Plan => "Reading plan",
             Screen::Help => "Help",
         }
+    }
+}
+
+/// A study's text as the notepad opens it: after a closing quote the
+/// cursor starts on a fresh line, not glued to the reference.
+pub(crate) fn writing_text(body: &str) -> String {
+    match body.rsplit('\n').next() {
+        Some(last) if last.starts_with('>') => format!("{body}\n\n"),
+        _ => body.to_string(),
     }
 }
 
@@ -3372,14 +3647,22 @@ fn step(index: usize, delta: isize, count: usize) -> usize {
 impl Render for OmaBibleApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.refocus) {
-            window.focus(&self.focus_handle, cx);
+            match (&self.study_editor, self.screen) {
+                (Some(editor), Screen::Notepad) => {
+                    let focus = editor.body.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                _ => window.focus(&self.focus_handle, cx),
+            }
         }
         self.poll_worker(cx);
+        self.viewport_height = f32::from(window.viewport_size().height);
         self.clamp_indices();
         self.track_plan_reading();
 
         let body: AnyElement = match self.screen {
             Screen::Reader => IntoElement::into_any_element(ReaderView::new(cx.entity())),
+            Screen::Notepad => render_notepad(self, cx),
             Screen::Plans | Screen::Plan => reading_plans::render_screen(self, cx),
             _ => render_simple_screen(self, cx).into_any_element(),
         };
@@ -3488,16 +3771,21 @@ fn scroll_reading_by(
 }
 
 fn render_status_bar(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
-    let word_count: usize = app
-        .chapter()
-        .map(|chapter| {
-            chapter
-                .verses
-                .iter()
-                .map(|verse| verse.split_whitespace().count())
-                .sum()
-        })
-        .unwrap_or(0);
+    let note_words = (app.screen == Screen::Notepad)
+        .then_some(app.study_editor.as_ref())
+        .flatten()
+        .map(|editor| editor.body.read(cx).value().split_whitespace().count());
+    let word_count: usize = note_words.unwrap_or_else(|| {
+        app.chapter()
+            .map(|chapter| {
+                chapter
+                    .verses
+                    .iter()
+                    .map(|verse| verse.split_whitespace().count())
+                    .sum()
+            })
+            .unwrap_or(0)
+    });
     let visual_count = app.has_multi_selection().then(|| app.selection_count());
     let status = if let Some(count) = visual_count {
         Some(
@@ -3563,8 +3851,8 @@ fn render_overlay(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> Option<An
         Overlay::NoteEditor => Some(render_note_editor(app, cx)),
         Overlay::Explore => Some(explore::render_explore(app, cx)),
         Overlay::Wheel => Some(chrome::render_wheel(app, cx)),
-        Overlay::StudyEditor => Some(render_study_editor(app, cx)),
         Overlay::StudyPicker => Some(render_study_picker(app, cx)),
+        Overlay::StudyCommentary => Some(explore::render_study_commentary(app, cx)),
         Overlay::PlanStart => Some(reading_plans::render_plan_start(app, cx)),
     }
 }
@@ -3585,14 +3873,16 @@ pub(crate) fn chip(id: SharedString, cx: &mut Context<OmaBibleApp>) -> Stateful<
         .text_color(cx.theme().foreground)
 }
 
-/// The study notepad: title, free text, then the verses and tags it holds.
-fn render_study_editor(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+/// The study notepad, full screen like the reading column: a big title,
+/// the text filling the page, then the verses and tags it holds. A small
+/// pill where the dock sits flips back to the Bible.
+fn render_notepad(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
     let Some(editor) = app.study_editor.as_ref() else {
-        return overlay_shell(cx, 760., div());
+        return div().into_any_element();
     };
     let id = editor.id;
     let Some(study) = app.studies.get(id) else {
-        return overlay_shell(cx, 760., div());
+        return div().into_any_element();
     };
     let verses: Vec<String> = study.verses.iter().map(StudyVerse::reference).collect();
     // Tags follow the text as it is typed, before it is saved.
@@ -3621,7 +3911,7 @@ fn render_study_editor(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyE
             div()
                 .text_size(px(12.))
                 .text_color(muted)
-                .child("No verses yet · press a on a verse in the reader to add it"),
+                .child("No verses yet · Ctrl+N opens the Bible, a on a verse brings it here"),
         );
     }
     for (index, reference) in verses.into_iter().enumerate() {
@@ -3639,9 +3929,9 @@ fn render_study_editor(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyE
                         .rounded_full()
                         .text_color(muted)
                         .hover(|style| style.text_color(cx.theme().foreground))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.remove_study_verse(id, index, cx);
+                            this.remove_study_verse(id, index, window, cx);
                         }))
                         .child(Icon::new(IconName::X).size(px(12.))),
                 ),
@@ -3669,118 +3959,203 @@ fn render_study_editor(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyE
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_study_editor(window, cx);
                     this.studies_query = query.clone();
                     this.studies_selected = 0;
-                    this.open_studies(cx);
+                    this.close_study_editor(window, cx);
                 }))
                 .child(format!("#{tag}")),
         );
     }
 
-    let armed = app.study_delete_armed == Some(id);
-    let delete = if armed {
-        text_button(
-            "study-delete",
-            IconName::Trash,
-            "Delete?",
-            false,
-            cx,
-            move |this, _, cx| this.delete_study(id, cx),
-        )
-    } else {
-        text_button(
-            "study-delete",
-            IconName::Trash,
-            "Delete",
-            false,
-            cx,
-            move |this, _, cx| this.delete_study(id, cx),
-        )
-    };
-    let done = text_button(
-        "study-done",
-        IconName::Check,
-        "Done",
-        true,
-        cx,
-        |this, window, cx| this.close_study_editor(window, cx),
-    );
-
-    let card = v_flex()
+    let column = v_flex()
         .w_full()
-        .rounded(px(18.))
-        .bg(cx.theme().popover)
-        .border_1()
-        .border_color(cx.theme().border)
-        .shadow_xl()
-        .overflow_hidden()
+        .max_w(px(760.))
+        .h_full()
+        .px(px(40.))
+        .pt(px(48.))
+        .pb(px(76.))
         .child(
             h_flex()
-                .w_full()
                 .items_center()
-                .justify_between()
-                .px(px(24.))
-                .pt(px(18.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .child(Icon::new(IconName::NotebookText).size(px(13.)))
-                        .child("STUDY"),
-                )
-                .child(div().text_size(px(11.)).text_color(muted).child(updated)),
+                .gap(px(6.))
+                .px(px(2.))
+                .text_size(px(11.))
+                .text_color(muted)
+                .child(Icon::new(IconName::NotebookText).size(px(13.)))
+                .child("STUDY")
+                .child("·")
+                .child(updated),
         )
         .child(
-            div()
-                .px(px(18.))
-                .pt(px(8.))
-                .text_size(px(18.))
-                .child(Input::new(&editor.title).appearance(false)),
+            div().pt(px(10.)).child(
+                Input::new(&editor.title)
+                    .appearance(false)
+                    .h(px(52.))
+                    .text_size(px(30.))
+                    .line_height(px(42.)),
+            ),
         )
         .child(
-            div()
-                .px(px(18.))
-                .pt(px(6.))
-                .text_size(px(15.))
-                .line_height(px(24.))
-                .child(Textarea::new(&editor.body)),
+            div().flex().flex_1().min_h_0().pt(px(6.)).child(
+                Textarea::new(&editor.body)
+                    .appearance(false)
+                    .h_full()
+                    .text_size(px(18.))
+                    .line_height(px(29.)),
+            ),
         )
         .child(
             v_flex()
                 .w_full()
                 .gap(px(8.))
-                .px(px(22.))
-                .pt(px(12.))
-                .pb(px(14.))
+                .px(px(2.))
+                .pt(px(14.))
                 .child(verse_row)
                 .child(tag_row),
-        )
-        .child(sheet_footer(
-            "Esc or Ctrl+Enter save and close · Ctrl+S save",
-            h_flex().gap(px(8.)).child(delete).child(done),
-            cx,
-        ));
+        );
 
-    overlay_shell(cx, 760., card)
+    div()
+        .relative()
+        .size_full()
+        .child(h_flex().size_full().justify_center().child(column))
+        .child(render_notepad_dock(app, id, cx))
+        .into_any_element()
+}
+
+/// The notepad's bottom pill, where the reader's dock sits: back to the
+/// Bible, the commentary on the study's verses, the list of studies, a new
+/// study, delete.
+fn render_notepad_dock(app: &OmaBibleApp, id: u64, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+    type Action = fn(&mut OmaBibleApp, u64, &mut Window, &mut Context<OmaBibleApp>);
+    let border = cx.theme().border;
+    let armed = app.study_delete_armed == Some(id);
+    let button = |key: &'static str,
+                  icon: IconName,
+                  label: &'static str,
+                  tip: &'static str,
+                  active: bool,
+                  cx: &mut Context<OmaBibleApp>,
+                  action: Action| {
+        let hover_bg = cx.theme().selection;
+        let hover_fg = cx.theme().foreground;
+        h_flex()
+            .id(key)
+            .h(px(32.))
+            .px(px(10.))
+            .gap(px(6.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(if active {
+                cx.theme().accent
+            } else {
+                cx.theme().muted_foreground
+            })
+            .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| action(this, id, window, cx)))
+            .child(Icon::new(icon).size(px(16.)))
+            .child(label)
+            .into_any_element()
+    };
+    let bible = button(
+        "notepad-bible",
+        IconName::BookOpen,
+        "Bible",
+        "Back to the Bible · Ctrl+N or Esc · press a on a verse there to bring it here",
+        false,
+        cx,
+        |this, _, window, cx| this.show_bible(window, cx),
+    );
+    let commentary = button(
+        "notepad-commentary",
+        IconName::BookText,
+        "Commentary",
+        "What the commentary says about this study's verses · Ctrl+R",
+        false,
+        cx,
+        |this, _, window, cx| this.open_study_commentary(window, cx),
+    );
+    let all = button(
+        "notepad-all",
+        IconName::LibraryBig,
+        "Studies",
+        "Switch to another study · Ctrl+O",
+        false,
+        cx,
+        |this, _, window, cx| this.open_study_switcher(window, cx),
+    );
+    let new = button(
+        "notepad-new",
+        IconName::Plus,
+        "New",
+        "Start a new study",
+        false,
+        cx,
+        |this, _, window, cx| this.new_study(window, cx),
+    );
+    let delete = button(
+        "notepad-delete",
+        IconName::Trash,
+        if armed { "Delete?" } else { "Delete" },
+        "Delete this study · click twice",
+        armed,
+        cx,
+        |this, id, _, cx| this.delete_study(id, cx),
+    );
+    let rule = || div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(border);
+    let pill = h_flex()
+        .id("notepad-dock")
+        .items_center()
+        .gap(px(2.))
+        .p(px(4.))
+        .rounded_full()
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(border)
+        .shadow_md()
+        .child(bible)
+        .child(rule())
+        .child(commentary)
+        .child(all)
+        .child(rule())
+        .child(new)
+        .child(delete);
+    div()
+        .absolute()
+        .bottom(px(14.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(pill)
+        .into_any_element()
 }
 
 /// Pick a study: to add the selected verses to, or to open.
 fn render_study_picker(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
-    let (eyebrow, title, adding) = match &app.study_pick {
-        Some(StudyPick::Add { label, .. }) => ("ADD TO STUDY", label.clone(), true),
-        Some(StudyPick::Open(_)) => ("IN YOUR STUDIES", "Open a study".to_string(), false),
+    let (eyebrow, title, new_row) = match &app.study_pick {
+        Some(StudyPick::Add { label, .. }) => (
+            "ADD TO STUDY",
+            label.clone(),
+            Some("Start one with these verses"),
+        ),
+        Some(StudyPick::Open(_)) => ("IN YOUR STUDIES", "Open a study".to_string(), None),
+        Some(StudyPick::Switch) => (
+            "YOUR STUDIES",
+            "Open a study".to_string(),
+            Some("Start an empty one"),
+        ),
         None => return overlay_shell(cx, 520., div()),
     };
+    let adding = matches!(app.study_pick, Some(StudyPick::Add { .. }));
+    let open = app.study_editor.as_ref().map(|editor| editor.id);
     let mut rows: Vec<(IconName, String, String)> = Vec::new();
-    if adding {
-        rows.push((
-            IconName::Plus,
-            "New study".to_string(),
-            "Start one with these verses".to_string(),
-        ));
+    if let Some(detail) = new_row {
+        rows.push((IconName::Plus, "New study".to_string(), detail.to_string()));
     }
     for id in app.study_pick_ids() {
         if let Some(study) = app.studies.get(id) {
@@ -3795,11 +4170,14 @@ fn render_study_picker(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyE
                 .map(|tag| format!("#{tag}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let detail = if tags.is_empty() {
+            let mut detail = if tags.is_empty() {
                 verses
             } else {
                 format!("{verses} · {tags}")
             };
+            if open == Some(id) {
+                detail = format!("Open now · {detail}");
+            }
             rows.push((
                 IconName::NotebookText,
                 study.display_title().to_string(),
@@ -3860,6 +4238,8 @@ fn render_study_picker(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyE
 
     let hint = if adding {
         "j/k choose · Enter add · n new study · Esc close"
+    } else if new_row.is_some() {
+        "j/k choose · Enter open · n new study · Esc close"
     } else {
         "j/k choose · Enter open · Esc close"
     };
@@ -5148,7 +5528,7 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
             "Your study notepads. n new · Enter open · / search or #tag · x delete · Esc back"
         }
         Screen::Help => "Keyboard shortcuts and usage. Esc or q to close",
-        Screen::Plans | Screen::Plan | Screen::Reader => "",
+        Screen::Plans | Screen::Plan | Screen::Reader | Screen::Notepad => "",
     };
 
     let items: Vec<(String, bool, bool)> = match app.screen {
@@ -5362,7 +5742,7 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
                 false,
             ),
             (
-                "s · studies · a · add verse to a study · write #tags to group studies".to_string(),
+                "Ctrl+N · notepad ↔ Bible · a · add verse to the open study and go to it (A picks one) · i · new study from verse · Ctrl+O · switch study · Ctrl+R · commentary on the study · write #tags to group them".to_string(),
                 false,
                 false,
             ),
@@ -5390,7 +5770,7 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
                 false,
             ),
         ],
-        Screen::Plans | Screen::Plan | Screen::Reader => vec![],
+        Screen::Plans | Screen::Plan | Screen::Reader | Screen::Notepad => vec![],
     };
 
     v_flex().size_full().items_center().child(
@@ -5510,4 +5890,12 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
                     )),
             ),
     )
+}
+
+impl OmaBibleApp {
+    /// Height for a sheet's scrolling body: `preferred`, or less in a short
+    /// window so the sheet's header and footer stay on screen.
+    pub(crate) fn sheet_body_height(&self, preferred: f32) -> Pixels {
+        px((self.viewport_height - 220.).clamp(140., preferred))
+    }
 }

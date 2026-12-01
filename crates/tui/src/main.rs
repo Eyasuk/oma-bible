@@ -69,7 +69,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut terminal = ratatui::init();
     let result = run_app(&mut terminal, &mut app);
     ratatui::restore();
-    app.store_notepad();
+    app.store_notepad(true);
     app.save_position();
     result?;
 

@@ -106,7 +106,12 @@ in GPUI, `h` / `l` change chapters directly.
 | `w` / double-click a word | Original Hebrew or Greek words of the verse, with the lexicon (GPUI) |
 | `Ctrl+Shift+D` | Move the shortcut dock to the next edge, or hide it (GPUI) |
 | `Space` / right-click | Open the action wheel (GPUI) |
-| `a` | Add the selected verse (GPUI: or visual range) to a study |
+| `Ctrl+N` | Notepad ↔ Bible: open your study full screen, and back |
+| `a` | Add the selected verse (GPUI: or visual range) to the open study, or pick one |
+| `A` | Pick which study gets the selected verse |
+| `i` | Start a new study from the selected verse |
+| `Ctrl+O` | Switch to another study (GPUI) |
+| `Ctrl+R` | In the notepad: commentary on the study's verses (GPUI) |
 | `s` | Your studies: titled notepads |
 | `S` | Bookmarks and study screen |
 | `t` | Installed translations |
@@ -137,17 +142,20 @@ clears the selection. Highlights are drawn as a marker stroke under each line of
 words and stay visible while a verse is selected.
 
 The small pill at the bottom is the shortcut dock: bookmark, note, highlight,
-copy, study verse, chapters, and settings. `Ctrl+Shift+D` (or the Dock row in settings) moves it to the
+copy, study verse, chapters, notepad, and settings. Hover a button to see its
+name and key. `Ctrl+Shift+D` (or the Dock row in settings) moves it to the
 left, top, or right edge, or hides it; the choice is saved.
 
 Right-click anywhere in the text to open the action wheel around the pointer;
 the verse under the pointer becomes the selected one. `Space` opens it in the
-middle of the window. The wheel is a ring cut into seven segments with a hole
-in the middle; pointing anywhere in a segment picks it, and a label under the
-ring names the picked tool and its key. Circle the ring with `l` / `j` / `→` /
-`↓` / `Tab` (clockwise) or `h` / `k` / `←` / `↑` / `Shift+Tab`, then press `Enter`.
-`1`–`7` or a tool's own key (`o`, `m`, `M`, `H`, `y`, `r`, `S`) runs one
-directly. `Esc`, `Space` or a click in the hole closes it.
+middle of the window. The wheel holds the study tools (the everyday verse
+actions are in the dock): **Add to study**, **New study from verse**, **Add to
+another study**, **Study verse**, **Your studies** and **Notepad**. It is a ring
+cut into segments with a hole in the middle; pointing anywhere in a segment
+picks it, and a label under the ring names the picked tool and its key. Circle
+the ring with `l` / `j` / `→` / `↓` / `Tab` (clockwise) or `h` / `k` / `←` / `↑`
+/ `Shift+Tab`, then press `Enter`. `1`–`6` or a tool's own key (`a`, `i`, `A`,
+`r`, `s`) runs one directly. `Esc`, `Space` or a click in the hole closes it.
 
 Notes in the open chapter lie in a loose pile at the middle of the right edge
 (the left edge when the dock is on the right), the back cards scattered at
@@ -177,17 +185,32 @@ translation appear above the verses they introduce.
 
 ### Studies
 
-A study is a titled notepad for working through a topic. Press `s` (or
-**Settings → Studies**) for the list, then `n` or **New study**. The notepad
-opens with the title focused; `Enter` moves to the text. Write freely: `Esc`,
-`Ctrl+Enter` or **Done** saves and closes, `Ctrl+S` saves as you go, and
-clicking outside the notepad also keeps what you wrote. A study left completely
-empty is discarded.
+A study is a titled notepad for working through a topic. It opens full screen,
+like the reading page: a big title, your text filling the page, and the verses
+and tags it holds underneath.
 
-- **Add verses.** In the reader, press `a` (or **Add to study** on the wheel)
-  on a verse or a visual range, and pick a study, or **New study** to start one
-  with those verses. The verses are listed in the notepad (click one to read it,
-  `×` to take it off) and their text is quoted into the study.
+Press `Ctrl+N` (or the **notepad** button in the bottom dock) to open it, and
+`Ctrl+N` again (or `Esc`, or **Bible** in its bottom pill) to go back to the
+Bible. The study stays open while you read, so you can flip back and forth as
+often as you like. With no study open, `Ctrl+N` opens the one you wrote in last,
+or starts a new one. The pill also has **Commentary**, **Studies** (switch to
+another study, also `Ctrl+O`), **New** and **Delete** (press twice); hover a
+button to see what it does. What you write is saved as you type.
+
+- **Add verses.** While a study is open, press `a` on a verse or a visual range
+  in the Bible (or **Add to study** on the wheel): the verses are added, quoted
+  where your cursor was, and you are back in the note to write about them. With
+  no study open, or with `A`, you pick a study instead.
+- **Start a study from a verse.** `i` (or **New study from verse** on the
+  wheel) starts a new study with the selected verses quoted in it; type a title
+  and write.
+- **Take a verse off.** The verses are listed under the text: click one to read
+  it, `×` to take it off. Its quote leaves the text too (a quote of several
+  verses stays until none of them is left).
+- **Commentary on your study.** `Ctrl+R` (or **Commentary**) shows what the
+  commentary says about every verse in the study, one card per passage. `c`
+  switches commentary, and **Quote** (or `1`–`9`) puts the start of a passage
+  into your study with its source.
 - **Marker in the reader.** Verses in any study show a small notepad icon.
   Hover it to see which studies; click it to open the study (or choose one when
   the verse is in several). Verses are matched by book code, so the marker shows
@@ -197,16 +220,20 @@ empty is discarded.
   and `/` searches titles, text and verses; start the search with `#` to match
   tags (`#gra` finds `#grace`).
 
-On the list, `Enter` opens a study and `x` twice deletes one. Studies live in
+The list (`s`, or **Settings → Studies**) shows every study: `n` starts one,
+`Enter` opens one and `x` twice deletes one. A new study left completely empty
+is discarded when you open another. Studies live in
 `studies.json`, shared by both apps.
 
-**In the terminal app** studies work the same way, with the keyboard: `s` opens
-the list (also **Settings → Studies**), `a` adds the selected verse, and studies
-show a `•` beside the verse number. The notepad has three parts, title, text and
+**In the terminal app** studies work the same way, with the keyboard: `Ctrl+N`
+flips between the notepad and the Bible, `a` adds the selected verse to the
+open study and goes to it (`A` picks one), `i` starts a study from the verse,
+`s` opens the list (also **Settings → Studies**),
+and studies show a `•` beside the verse number. The notepad has three parts, title, text and
 verses; `Tab` / `Shift+Tab` move between them. The text is a small editor
 (arrows, `Home` / `End`, `PgUp` / `PgDn`, `Enter` for a new line). In the verse
-list, `Enter` reads a verse and `x` takes it off. `Esc` saves and closes,
-`Ctrl+S` saves as you go, and quitting with `Ctrl+C` keeps what you wrote.
+list, `Enter` reads a verse and `x` takes it off, with its quote. `Esc` or `Ctrl+N` saves and
+goes to the Bible, `Ctrl+S` saves as you go, and quitting keeps what you wrote.
 
 ### Original Hebrew and Greek words
 

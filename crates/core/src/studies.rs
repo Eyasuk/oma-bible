@@ -316,13 +316,17 @@ impl Studies {
         added
     }
 
-    /// Takes one verse off a study; its quoted text stays.
+    /// Takes one verse off a study, with the quote that brought it in once
+    /// no other verse of that quote is left.
     pub fn remove_verse(&mut self, id: u64, index: usize) -> Option<StudyVerse> {
         let study = self.items.iter_mut().find(|study| study.id == id)?;
-        (index < study.verses.len()).then(|| {
-            study.updated = now_seconds();
-            study.verses.remove(index)
-        })
+        if index >= study.verses.len() {
+            return None;
+        }
+        study.updated = now_seconds();
+        let verse = study.verses.remove(index);
+        study.body = without_quote(&study.body, &verse, &study.verses);
+        Some(verse)
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -405,6 +409,64 @@ impl Studies {
 
 pub fn studies_path() -> PathBuf {
     crate::state_dir().join("studies.json")
+}
+
+/// The study text without the quote lines (`> “…” — Book 3:16-18`) that
+/// cite `removed`, unless one of their other verses is still in `kept`. A
+/// blank line left doubled by the removal goes too.
+fn without_quote(body: &str, removed: &StudyVerse, kept: &[StudyVerse]) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let drop = quote_verses(line, &removed.book, removed.chapter).is_some_and(|verses| {
+            verses.contains(&removed.verse)
+                && !verses.iter().any(|verse| {
+                    kept.iter().any(|other| {
+                        other.book == removed.book
+                            && other.chapter == removed.chapter
+                            && other.verse == *verse
+                    })
+                })
+        });
+        if drop {
+            // Also drop the blank line that separated the quote.
+            if out.last().is_some_and(|last| last.trim().is_empty()) {
+                out.pop();
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    while out.first().is_some_and(|first| first.trim().is_empty()) {
+        out.remove(0);
+    }
+    out.join("\n").trim_end().to_string()
+}
+
+/// The verses a quote line cites in `book` `chapter`: `3:16`, `3:16-18` or
+/// `3:1,3`.
+fn quote_verses(line: &str, book: &str, chapter: u32) -> Option<Vec<u32>> {
+    let line = line.trim();
+    if !line.starts_with('>') {
+        return None;
+    }
+    let (_, reference) = line.rsplit_once(" — ")?;
+    let spec = reference
+        .trim()
+        .strip_prefix(book)?
+        .trim_start()
+        .strip_prefix(&format!("{chapter}:"))?;
+    let mut verses = Vec::new();
+    for part in spec.split(',') {
+        match part.split_once('-') {
+            Some((from, to)) => {
+                let (from, to): (u32, u32) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
+                verses.extend(from..=to);
+            }
+            None => verses.push(part.trim().parse().ok()?),
+        }
+    }
+    Some(verses)
 }
 
 #[cfg(test)]
@@ -544,5 +606,41 @@ mod tests {
         // Older or hand-written files without the optional fields still load.
         let minimal: Studies = serde_json::from_str(r#"[{"id": 1}]"#).unwrap();
         assert_eq!(minimal.items()[0].display_title(), UNTITLED);
+    }
+
+    #[test]
+    fn removing_a_verse_removes_its_quote() {
+        let verse = |number| StudyVerse {
+            translation: String::from("KJV"),
+            book_id: String::from("JHN"),
+            book: String::from("John"),
+            chapter: 3,
+            verse: number,
+        };
+        let mut studies = Studies::default();
+        let id = studies.create("Love");
+        studies.update(id, "Love", "Intro");
+        studies.add_verses(id, &[verse(16)], Some("> “For God” — John 3:16"));
+        studies.add_verses(
+            id,
+            &[verse(17), verse(18)],
+            Some("> “For God sent” — John 3:17-18"),
+        );
+        studies.update(
+            id,
+            "Love",
+            &format!("{}\n\nMy thoughts", studies.get(id).unwrap().body),
+        );
+
+        studies.remove_verse(id, 0);
+        assert_eq!(
+            studies.get(id).unwrap().body,
+            "Intro\n\n> “For God sent” — John 3:17-18\n\nMy thoughts"
+        );
+        // A range quote stays while one of its verses is left.
+        studies.remove_verse(id, 0);
+        assert!(studies.get(id).unwrap().body.contains("John 3:17-18"));
+        studies.remove_verse(id, 0);
+        assert_eq!(studies.get(id).unwrap().body, "Intro\n\nMy thoughts");
     }
 }

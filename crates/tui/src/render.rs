@@ -286,13 +286,13 @@ fn visible_verse_count(starts: &[usize], scroll: usize, height: usize) -> usize 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let hints = match app.focus {
         Focus::Books => {
-            "Books: j/k · h/l switch pane · Enter: chapters · [/] chapter · m mark · / search · s studies · p plans · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
+            "Books: j/k · h/l switch pane · Enter: chapters · [/] chapter · m mark · / search · s studies · p plans · ^N notepad · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
         }
         Focus::Chapters => {
-            "Chapters: j/k · h/l switch pane · Enter: verses · [/] chapter · m mark · / search · s studies · p plans · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
+            "Chapters: j/k · h/l switch pane · Enter: verses · [/] chapter · m mark · / search · s studies · p plans · ^N notepad · S bookmarks · D add · t translations · T theme · , settings · ? help · q quit"
         }
         Focus::Verses => {
-            "Verses: j/k · h/l switch pane · Ctrl+d/u page · gg/G top/bottom · a add to study · s studies · p plans · m mark · M note · / search · n/N next/prev · [/] chapter · S bookmarks · D add · q quit"
+            "Verses: j/k · h/l switch pane · Ctrl+d/u page · gg/G top/bottom · a add to study · i new study · p plans · ^N notepad · s studies · m mark · M note · / search · n/N next/prev · [/] chapter · S bookmarks · D add · q quit"
         }
     };
     let text = match &app.message {
@@ -1140,7 +1140,10 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("n / N", "Next / previous search match"),
         ("m", "Toggle a bookmark on the selected verse"),
         ("M", "Add or edit a note for the selected verse"),
-        ("a", "Add the selected verse to a study"),
+        ("a", "Add the verse to the open study, or pick one"),
+        ("A", "Pick which study gets the verse"),
+        ("i", "Start a new study from the verse"),
+        ("Ctrl+N", "Notepad ↔ Bible: open your study, then back"),
         ("s", "Your studies (titled notepads)"),
         ("p", "Reading plans: today's reading and progress"),
         ("S", "Bookmarks & study screen"),
@@ -1182,7 +1185,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
         ("n, Enter", "New study · open the selected one"),
         ("/ #tag", "Search titles, text and verses, or tags"),
         ("x x", "Delete the selected study"),
-        ("Tab", "Notepad: title, text, verses · Esc saves"),
+        ("Tab", "Notepad: title, text, verses · Esc to the Bible"),
         ("Plans", "Reading plans"),
         ("Enter", "Start a plan, or read the selected day"),
         ("Space / x", "Mark the selected day done or unread"),
@@ -1277,9 +1280,11 @@ fn render_screen_footer(frame: &mut Frame, area: Rect, app: &App) {
         Screen::StudyPicker => "j/k move · Enter add · n new study · Esc cancel",
         Screen::Notepad => match app.notepad.as_ref().map(|notepad| notepad.focus) {
             Some(NotepadFocus::Verses) => {
-                "Verses: j/k move · Enter read · x remove · Tab next · Esc save & close"
+                "Verses: j/k move · Enter read · x remove · Tab next · Esc/^N Bible"
             }
-            _ => "Tab title/text/verses · write #tags · Ctrl+S save · Esc save & close",
+            _ => {
+                "Tab title/text/verses · write #tags · Ctrl+S save · Esc/^N Bible (a there adds a verse)"
+            }
         },
         Screen::Plans => "j/k move · Enter open a plan or start one · Esc back",
         Screen::Plan => {
