@@ -26,6 +26,7 @@ use crate::chrome;
 use crate::explore::{self, Explore, ExploreTab};
 use crate::plans::{self as reading_plans, PlanArm, PlanScrollWatch, PlanStart};
 use crate::reader::ReaderView;
+use crate::study_split::{TileDrag, TileKind};
 use crate::theme as app_theme;
 use crate::tools::Tool;
 
@@ -281,6 +282,9 @@ pub struct OmaBibleApp {
     pub plans_return: Screen,
     /// Cross-references, commentary and footnotes for one verse.
     pub explore: Explore,
+    /// The tile workspace's columns, each a stack of tiles. Saved in
+    /// `settings.tile_layout` whenever a tile is added or closed.
+    pub tile_columns: Vec<Vec<TileKind>>,
     /// Give keyboard focus back to the reader on the next render.
     refocus: bool,
 
@@ -414,6 +418,7 @@ impl OmaBibleApp {
             plan_start: None,
             plans_return: Screen::Reader,
             explore: Explore::default(),
+            tile_columns: TileKind::layout_from_settings(settings.tile_layout.as_deref()),
             refocus: false,
             overlay: Overlay::None,
             wheel_center: None,
@@ -443,7 +448,7 @@ impl OmaBibleApp {
         app.translation_selected = app.translation_index;
         app.nav_book_index = app.book_index;
         app.nav_chapter_index = app.chapter_index;
-        app.reading_scroll.scroll_to_item(0);
+        app.scroll_to_verse_later(cx);
 
         if app.library.translations().is_empty() {
             app.open_downloads(Screen::Reader, cx);
@@ -740,19 +745,42 @@ impl OmaBibleApp {
     }
 
     /// Scroll the reader to a verse, accounting for skipped empty verses.
-    fn scroll_to_verse(&self, verse_index: usize) {
+    pub(crate) fn scroll_to_verse(&self, verse_index: usize) {
+        self.reading_scroll
+            .scroll_to_item(self.verse_scroll_item(verse_index));
+    }
+
+    /// The scroll child for a verse: child 0 is the chapter heading.
+    fn verse_scroll_item(&self, verse_index: usize) -> usize {
         let visible = self.visible_verse_indices();
         if visible.is_empty() {
-            self.reading_scroll.scroll_to_item(0);
-            return;
+            return 0;
         }
         let position = visible
             .iter()
             .position(|index| *index == verse_index)
             .or_else(|| visible.iter().position(|index| *index > verse_index))
             .unwrap_or(visible.len() - 1);
-        // Child 0 is the chapter heading; verse rows follow.
-        self.reading_scroll.scroll_to_item(position + 1);
+        position + 1
+    }
+
+    /// Scroll once the next frame has laid the reading column out, so a
+    /// fresh window or a layout change lands on the selected verse.
+    pub(crate) fn scroll_to_verse_later(&self, cx: &mut Context<Self>) {
+        let item = self.verse_scroll_item(self.verse_index);
+        let scroll = self.reading_scroll.clone();
+        scroll.scroll_to_item(item);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(32))
+                .await;
+            this.update(cx, |_, cx| {
+                scroll.scroll_to_item(item);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn clamp_indices(&mut self) {
@@ -1812,6 +1840,22 @@ impl OmaBibleApp {
 
     /// Whether a tool's state is "on" for the selected verse.
     pub fn tool_active(&self, tool: Tool) -> bool {
+        let workspace = self.screen == Screen::Reader && self.settings.study_split;
+        if workspace {
+            match tool {
+                Tool::Note => return self.has_tile(TileKind::Note),
+                Tool::Explore => return self.has_tile(TileKind::Study),
+                Tool::Notepad => return self.has_tile(TileKind::Notepad),
+                Tool::Sidebar => return self.has_tile(TileKind::Sidebar),
+                Tool::Reader => return self.has_tile(TileKind::Reader),
+                Tool::Interlinear => return self.has_tile(TileKind::Interlinear),
+                Tool::WordStudy => return self.has_tile(TileKind::WordStudy),
+                Tool::Commentary => return self.has_tile(TileKind::Commentary),
+                Tool::CrossReferences => return self.has_tile(TileKind::CrossReferences),
+                Tool::Footnotes => return self.has_tile(TileKind::Footnotes),
+                _ => {}
+            }
+        }
         let Some((translation, book, chapter, verse)) = self.current_reference() else {
             return false;
         };
@@ -1833,24 +1877,46 @@ impl OmaBibleApp {
             Tool::Explore => self.overlay == Overlay::Explore,
             Tool::AddToStudy => !self.studies_for_verse(self.verse_index).is_empty(),
             Tool::Notepad => self.study_editor.is_some(),
+            Tool::Split => self.settings.study_split,
             Tool::Studies => self.screen == Screen::Studies,
-            Tool::Copy | Tool::NewStudy | Tool::PickStudy => false,
+            Tool::Sidebar
+            | Tool::Reader
+            | Tool::Interlinear
+            | Tool::WordStudy
+            | Tool::Commentary
+            | Tool::CrossReferences
+            | Tool::Footnotes
+            | Tool::Copy
+            | Tool::NewStudy
+            | Tool::PickStudy => false,
         }
     }
 
     pub fn run_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.screen == Screen::Reader && self.settings.study_split;
         self.overlay = Overlay::None;
         self.wheel_hover = None;
         match tool {
             Tool::Bookmark => self.toggle_bookmark(cx),
+            Tool::Note if workspace => self.toggle_tile(TileKind::Note, cx),
             Tool::Note => self.open_note_for_current_smart(window, cx),
             Tool::Highlight => self.open_highlight(cx),
             Tool::Copy => self.copy_current_verse(cx),
+            Tool::Explore if workspace => self.toggle_tile(TileKind::Study, cx),
             Tool::Explore => self.open_explore(ExploreTab::References, cx),
+            Tool::Split => self.toggle_study_split(cx),
+            Tool::Sidebar => self.toggle_tile(TileKind::Sidebar, cx),
+            Tool::Reader => self.toggle_tile(TileKind::Reader, cx),
+            Tool::Interlinear => self.toggle_tile(TileKind::Interlinear, cx),
+            Tool::WordStudy => self.toggle_tile(TileKind::WordStudy, cx),
+            Tool::Commentary => self.toggle_tile(TileKind::Commentary, cx),
+            Tool::CrossReferences => self.toggle_tile(TileKind::CrossReferences, cx),
+            Tool::Footnotes => self.toggle_tile(TileKind::Footnotes, cx),
             Tool::AddToStudy => self.open_add_to_study(window, cx),
             Tool::NewStudy => self.new_study_from_selection(window, cx),
             Tool::PickStudy => self.pick_study_for_selection(cx),
             Tool::Studies => self.open_study_switcher(window, cx),
+            Tool::Notepad if workspace => self.toggle_tile(TileKind::Notepad, cx),
             Tool::Notepad => self.toggle_notepad(window, cx),
             Tool::Settings => self.open_settings_sheet(cx),
             Tool::Chapters => self.open_navigator(cx),
@@ -2760,6 +2826,31 @@ impl OmaBibleApp {
             return;
         }
 
+        // While typing in a tile (the notepad or a prompt field), leave the
+        // keystrokes to the text field; only the workspace toggle and save
+        // still apply.
+        let workspace_command = ctrl || ks.modifiers.platform;
+        if self.screen == Screen::Reader
+            && self.settings.study_split
+            && self.overlay == Overlay::None
+            && window
+                .focused(cx)
+                .is_some_and(|handle| handle != self.focus_handle)
+        {
+            if workspace_command && key == "b" {
+                self.toggle_study_split(cx);
+                window.focus(&self.focus_handle, cx);
+            } else if workspace_command && key == "n" {
+                self.toggle_notepad_in_workspace(window, cx);
+                window.focus(&self.focus_handle, cx);
+            } else if workspace_command && key == "s" {
+                self.save_study_editor(cx);
+            } else if key == "escape" {
+                window.focus(&self.focus_handle, cx);
+            }
+            return;
+        }
+
         // So does the notepad while it is on screen. Esc and Ctrl+N go to
         // the Bible and leave the study open for adding verses.
         let command = ctrl || ks.modifiers.platform;
@@ -2815,6 +2906,10 @@ impl OmaBibleApp {
             return;
         }
 
+        if ctrl && key == "b" && self.screen == Screen::Reader {
+            self.toggle_study_split(cx);
+            return;
+        }
         if ctrl && key == "c" {
             // Copy a mouse selection when one exists; Ctrl+C is still the
             // quit shortcut when nothing is selected.
@@ -3088,6 +3183,10 @@ impl OmaBibleApp {
         if self.studies.get(id).is_none() {
             return;
         }
+        // Opened from the tile workspace (sidebar, picker, an overlay over
+        // the tiles), the study stays in a Notepad tile instead of taking
+        // over the whole screen.
+        let in_workspace = self.screen == Screen::Reader && self.settings.study_split;
         self.overlay = Overlay::None;
         self.study_pick = None;
         self.study_delete_armed = None;
@@ -3095,7 +3194,12 @@ impl OmaBibleApp {
             if editor.id == id {
                 let focus = editor.body.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
-                self.screen = Screen::Notepad;
+                if in_workspace {
+                    self.screen = Screen::Reader;
+                    self.ensure_tile(TileKind::Notepad, cx);
+                } else {
+                    self.screen = Screen::Notepad;
+                }
                 cx.notify();
                 return;
             }
@@ -3151,15 +3255,25 @@ impl OmaBibleApp {
             window.focus(&focus, cx);
         }
         self.study_editor = Some(StudyEditor { id, title, body });
-        self.screen = Screen::Notepad;
+        if in_workspace {
+            self.screen = Screen::Reader;
+            self.ensure_tile(TileKind::Notepad, cx);
+        } else {
+            self.screen = Screen::Notepad;
+        }
         cx.notify();
     }
 
     /// Ctrl+N and the dock's notepad: from the Bible to the open study (or
-    /// the one written last, or a new one), and back.
+    /// the one written last, or a new one), and back. In the tile workspace
+    /// the notepad is a tile that Ctrl+N shows or hides.
     pub fn toggle_notepad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen == Screen::Notepad {
             self.show_bible(window, cx);
+            return;
+        }
+        if self.screen == Screen::Reader && self.settings.study_split {
+            self.toggle_notepad_in_workspace(window, cx);
             return;
         }
         let id = match &self.study_editor {
@@ -3357,13 +3471,15 @@ impl OmaBibleApp {
         self.clear_visual();
         self.scroll_to_verse(self.verse_index);
         self.save_position();
-        self.set_status(
+        let message = if self.settings.study_split {
+            format!("Reading {}", verse.reference())
+        } else {
             format!(
                 "Reading {} · Ctrl+N goes back to the study",
                 verse.reference()
-            ),
-            cx,
-        );
+            )
+        };
+        self.set_status(message, cx);
     }
 
     /// Studies holding a verse of the open chapter, most recent first.
@@ -3442,8 +3558,11 @@ impl OmaBibleApp {
         let _ = self.store_study_editor(false, cx);
         self.save_studies();
         self.open_study_editor(id, false, window, cx);
-        self.status =
-            format!("Added {label} · write about it, Ctrl+N goes back to the Bible").into();
+        self.status = if self.screen == Screen::Reader && self.settings.study_split {
+            format!("Added {label} · write about it in the Notepad tile").into()
+        } else {
+            format!("Added {label} · write about it, Ctrl+N goes back to the Bible").into()
+        };
         cx.notify();
     }
 
@@ -3660,7 +3779,11 @@ impl Render for OmaBibleApp {
         self.clamp_indices();
         self.track_plan_reading();
 
+        if self.screen == Screen::Reader && self.settings.study_split {
+            self.sync_split_target(cx);
+        }
         let body: AnyElement = match self.screen {
+            Screen::Reader if self.settings.study_split => crate::study_split::render(self, cx),
             Screen::Reader => IntoElement::into_any_element(ReaderView::new(cx.entity())),
             Screen::Notepad => render_notepad(self, cx),
             Screen::Plans | Screen::Plan => reading_plans::render_screen(self, cx),
@@ -3713,7 +3836,7 @@ impl Render for OmaBibleApp {
             .then(|| chrome::render_notes_stack(self, cx))
             .flatten();
 
-        let content = v_flex()
+        let mut content = v_flex()
             .relative()
             .size_full()
             .bg(cx.theme().background)
@@ -3729,6 +3852,17 @@ impl Render for OmaBibleApp {
                     .children(dock),
             )
             .child(status_bar);
+        if self.screen == Screen::Reader && !self.settings.study_split {
+            content = content
+                .on_drop(
+                    cx.listener(|this, drag: &TileDrag, _, cx| this.drop_tile_on_reader(drag, cx)),
+                )
+                .drag_over::<TileDrag>(|style, _, _, cx| {
+                    style
+                        .border_2()
+                        .border_color(cx.theme().accent.opacity(0.6))
+                });
+        }
 
         div()
             .id("oma-bible-root")
@@ -5749,6 +5883,11 @@ fn render_simple_screen(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> imp
             (
                 "p · reading plans · Space marks a day done · reading to a chapter's end counts"
                     .to_string(),
+                false,
+                false,
+            ),
+            (
+                "Ctrl+B · tile workspace (sidebar, reader, interlinear, word study and study tools as resizable tiles) · drag tools from the dock onto a column to tile them · × closes a tile · click a word or use the arrows to study it".to_string(),
                 false,
                 false,
             ),

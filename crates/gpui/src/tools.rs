@@ -12,6 +12,14 @@ pub enum Tool {
     Highlight,
     Copy,
     Explore,
+    Split,
+    Sidebar,
+    Reader,
+    Interlinear,
+    WordStudy,
+    Commentary,
+    CrossReferences,
+    Footnotes,
     AddToStudy,
     NewStudy,
     PickStudy,
@@ -23,15 +31,28 @@ pub enum Tool {
 impl Tool {
     /// The dock stays minimal: verse actions, then navigation and settings
     /// after a divider.
-    pub const DOCK: [Self; 8] = [
+    pub const DOCK: [Self; 9] = [
         Self::Bookmark,
         Self::Note,
         Self::Highlight,
         Self::Copy,
         Self::Explore,
+        Self::Split,
         Self::Chapters,
         Self::Notepad,
         Self::Settings,
+    ];
+
+    /// Tiles shown in the dock while the tile workspace is open, so any
+    /// tile that was closed can be opened again.
+    pub const TILE_DOCK: [Self; 7] = [
+        Self::Sidebar,
+        Self::Reader,
+        Self::Interlinear,
+        Self::WordStudy,
+        Self::Commentary,
+        Self::CrossReferences,
+        Self::Footnotes,
     ];
 
     /// The wheel is for studying, clockwise from the top; the everyday
@@ -53,6 +74,14 @@ impl Tool {
             Self::Highlight => IconName::Highlighter,
             Self::Copy => IconName::Copy,
             Self::Explore => IconName::Waypoints,
+            Self::Split => IconName::Columns2,
+            Self::Sidebar => IconName::LibraryBig,
+            Self::Reader => IconName::BookOpen,
+            Self::Interlinear => IconName::BookOpenText,
+            Self::WordStudy => IconName::Languages,
+            Self::Commentary => IconName::BookText,
+            Self::CrossReferences => IconName::Link,
+            Self::Footnotes => IconName::TextQuote,
             Self::AddToStudy => IconName::NotebookPen,
             Self::NewStudy => IconName::BookPlus,
             Self::PickStudy => IconName::ListPlus,
@@ -70,6 +99,14 @@ impl Tool {
             Self::Highlight => "Highlight",
             Self::Copy => "Copy",
             Self::Explore => "Study verse",
+            Self::Split => "Tile workspace",
+            Self::Sidebar => "Sidebar",
+            Self::Reader => "Reader",
+            Self::Interlinear => "Interlinear",
+            Self::WordStudy => "Word study",
+            Self::Commentary => "Commentary",
+            Self::CrossReferences => "Cross-references",
+            Self::Footnotes => "Footnotes",
             Self::AddToStudy => "Add to study",
             Self::NewStudy => "New study from verse",
             Self::PickStudy => "Add to another study",
@@ -88,6 +125,14 @@ impl Tool {
             Self::Highlight => "H",
             Self::Copy => "y",
             Self::Explore => "r",
+            Self::Split => "Ctrl+B",
+            Self::Sidebar
+            | Self::Reader
+            | Self::Interlinear
+            | Self::WordStudy
+            | Self::Commentary
+            | Self::CrossReferences
+            | Self::Footnotes => "drag",
             Self::AddToStudy => "a",
             Self::NewStudy => "i",
             Self::PickStudy => "A",
@@ -102,7 +147,18 @@ impl Tool {
     pub fn is_verse_action(self) -> bool {
         !matches!(
             self,
-            Self::Chapters | Self::Studies | Self::Notepad | Self::Settings
+            Self::Chapters
+                | Self::Split
+                | Self::Sidebar
+                | Self::Reader
+                | Self::Interlinear
+                | Self::WordStudy
+                | Self::Commentary
+                | Self::CrossReferences
+                | Self::Footnotes
+                | Self::Studies
+                | Self::Notepad
+                | Self::Settings
         )
     }
 }

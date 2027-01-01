@@ -20,11 +20,20 @@ use crate::words::{self, WordHits};
 #[derive(IntoElement)]
 pub struct ReaderView {
     app: Entity<OmaBibleApp>,
+    /// Tighter layout and text for the split study column.
+    compact: bool,
 }
 
 impl ReaderView {
     pub fn new(app: Entity<OmaBibleApp>) -> Self {
-        Self { app }
+        Self {
+            app,
+            compact: false,
+        }
+    }
+
+    pub fn compact(app: Entity<OmaBibleApp>) -> Self {
+        Self { app, compact: true }
     }
 }
 
@@ -47,7 +56,13 @@ impl RenderOnce for ReaderView {
             .unwrap_or(&[]);
         let visible_verses = state.visible_verse_indices();
         let selected = state.verse_index;
-        let font_size = state.reader_font_size();
+        let compact = self.compact;
+        let font_size = if compact {
+            (state.reader_font_size() * 0.68).clamp(15., 22.)
+        } else {
+            state.reader_font_size()
+        };
+        let gutter = if compact { 18. } else { 40. };
         let show_numbers = state.settings.show_verse_numbers;
         let search_query = state.search_query.trim().to_string();
         let search_matches = state.search_matches.clone();
@@ -73,15 +88,15 @@ impl RenderOnce for ReaderView {
             .items_center()
             .overflow_y_scroll()
             .track_scroll(scroll)
-            .pt(px(72.))
-            .pb(px(80.));
+            .pt(px(if compact { 36. } else { 72. }))
+            .pb(px(if compact { 72. } else { 80. }));
 
         if translation_name.is_none() {
             content = content.child(
                 v_flex()
                     .w_full()
                     .max_w(px(760.))
-                    .px(px(40.))
+                    .px(px(gutter))
                     .items_center()
                     .gap_3()
                     .child(
@@ -108,7 +123,7 @@ impl RenderOnce for ReaderView {
                 v_flex()
                     .w_full()
                     .max_w(px(760.))
-                    .px(px(40.))
+                    .px(px(gutter))
                     .items_center()
                     .gap_3()
                     .child(
@@ -129,7 +144,7 @@ impl RenderOnce for ReaderView {
                     v_flex()
                         .w_full()
                         .max_w(px(760.))
-                        .px(px(40.))
+                        .px(px(gutter))
                         .items_center()
                         .pb(px(52.))
                         .child(chapter_heading(&app, reference, cx)),
@@ -197,7 +212,7 @@ impl RenderOnce for ReaderView {
                         .max_w(px(760.))
                         .items_start()
                         .gap(px(14.))
-                        .px(px(40.))
+                        .px(px(gutter))
                         .py(px(10.))
                         .cursor_pointer()
                         .border_1()
@@ -416,8 +431,8 @@ impl RenderOnce for ReaderView {
                             .w_full()
                             .items_center()
                             .children(headings.into_iter().map(|heading| {
-                                let indent = px(if show_numbers { 76. } else { 40. });
-                                let heading_row = div().w_full().max_w(px(760.)).px(px(40.));
+                                let indent = px(if show_numbers { gutter + 36. } else { gutter });
+                                let heading_row = div().w_full().max_w(px(760.)).px(px(gutter));
                                 let heading_row = if rtl {
                                     heading_row.pr(indent)
                                 } else {

@@ -146,6 +146,38 @@ impl OmaBibleApp {
         cx.notify();
     }
 
+    /// Point the study data at the selected verse without opening the
+    /// sheet. The split study layout calls this as the cursor moves.
+    pub(crate) fn sync_split_target(&mut self, cx: &mut Context<Self>) {
+        let (Some(translation), Some(book), Some(chapter)) =
+            (self.translation(), self.book(), self.chapter())
+        else {
+            return;
+        };
+        let target = ExploreTarget {
+            book_index: self.book_index,
+            book_id: translation.book_id(self.book_index),
+            book_name: book.name.clone(),
+            chapter: chapter.number,
+            verse: self.verse_index as u32 + 1,
+        };
+        let same = self.explore.target.as_ref().is_some_and(|current| {
+            current.book_index == target.book_index
+                && current.book_id == target.book_id
+                && current.book_name == target.book_name
+                && current.chapter == target.chapter
+                && current.verse == target.verse
+        });
+        if same {
+            return;
+        }
+        self.explore.target = Some(target);
+        self.explore.selected = 0;
+        self.explore.word = None;
+        self.explore.clicked = None;
+        self.load_explore(cx);
+    }
+
     /// Open the Original tab on the selected verse, picking the original
     /// word behind `clicked` when it can be matched.
     pub fn open_word(&mut self, clicked: Option<ClickedWord>, cx: &mut Context<Self>) {
@@ -288,7 +320,7 @@ impl OmaBibleApp {
     }
 
     /// The original words of the target verse.
-    fn target_words(&self) -> Option<Fetch<&[OriginalWord]>> {
+    pub(crate) fn target_words(&self) -> Option<Fetch<&[OriginalWord]>> {
         let target = self.explore.target.as_ref()?;
         let book = target.book_id.clone()?;
         Some(
@@ -307,7 +339,7 @@ impl OmaBibleApp {
 
     /// The picked original word: chosen on the tab, else matched from the
     /// word double-clicked in the reader, else the first.
-    fn picked_word(&self) -> Option<usize> {
+    pub(crate) fn picked_word(&self) -> Option<usize> {
         let Some(Fetch::Ready(words)) = self.target_words() else {
             return None;
         };
@@ -326,7 +358,7 @@ impl OmaBibleApp {
             .or(Some(0))
     }
 
-    fn pick_word(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn pick_word(&mut self, index: usize, cx: &mut Context<Self>) {
         self.explore.word = Some(index);
         self.ensure_word_lexicon(cx);
         cx.notify();
@@ -363,7 +395,7 @@ impl OmaBibleApp {
         .detach();
     }
 
-    fn step_word(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn step_word(&mut self, delta: isize, cx: &mut Context<Self>) {
         let count = match self.target_words() {
             Some(Fetch::Ready(words)) => words.len(),
             _ => 0,
@@ -729,17 +761,7 @@ pub fn render_explore(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyEl
         return crate::app::overlay_shell(cx, 640., div());
     };
     let reference = format!("{} {}:{}", target.book_name, target.chapter, target.verse);
-    let footnotes: Vec<String> = app
-        .translation()
-        .and_then(|translation| translation.books.get(target.book_index))
-        .and_then(|book| book.chapter(target.chapter))
-        .map(|chapter| {
-            chapter
-                .footnotes_for(target.verse)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let footnotes = target_footnotes(app, &target);
 
     let tabs = h_flex().gap(px(6.)).px(px(18.)).pb(px(12.)).children(
         ExploreTab::ALL.iter().enumerate().map(|(index, &tab)| {
@@ -842,6 +864,169 @@ pub fn render_explore(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyEl
         );
 
     crate::app::overlay_shell(cx, 680., card)
+}
+
+fn target_footnotes(app: &OmaBibleApp, target: &ExploreTarget) -> Vec<String> {
+    app.translation()
+        .and_then(|translation| translation.books.get(target.book_index))
+        .and_then(|book| book.chapter(target.chapter))
+        .map(|chapter| {
+            chapter
+                .footnotes_for(target.verse)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tile_missing(text: &'static str, cx: &App) -> AnyElement {
+    div()
+        .size_full()
+        .p(px(16.))
+        .text_size(px(13.))
+        .line_height(px(21.))
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+        .into_any_element()
+}
+
+fn tile_scroll(id: &'static str, body: AnyElement) -> AnyElement {
+    div()
+        .id(id)
+        .size_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(14.))
+        .py(px(12.))
+        .child(body)
+        .into_any_element()
+}
+
+/// The study sheet as a tile: the selected verse's cross-references,
+/// commentary, footnotes and original words behind a row of tabs.
+pub(crate) fn study_tile(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+    let Some(target) = app.explore.target.clone() else {
+        return tile_missing("Select a verse in the reader to study it.", cx);
+    };
+    let reference = format!("{} {}:{}", target.book_name, target.chapter, target.verse);
+    let footnotes = target_footnotes(app, &target);
+    let border = cx.theme().border;
+
+    let tabs = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(border)
+        .children(ExploreTab::ALL.iter().enumerate().map(|(index, &tab)| {
+            let active = tab == app.explore.tab;
+            let count = match tab {
+                ExploreTab::References => app.reference_count(),
+                ExploreTab::Footnotes => footnotes.len(),
+                ExploreTab::Commentary => 0,
+                ExploreTab::Original => match app.target_words() {
+                    Some(Fetch::Ready(words)) => words.len(),
+                    _ => 0,
+                },
+            };
+            let hover = cx.theme().muted;
+            h_flex()
+                .id(SharedString::from(format!("tile-study-tab-{index}")))
+                .items_center()
+                .gap(px(5.))
+                .px(px(9.))
+                .py(px(4.))
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .when(active, |pill| {
+                    pill.bg(cx.theme().accent)
+                        .text_color(cx.theme().accent_foreground)
+                })
+                .when(!active, |pill| {
+                    pill.text_color(cx.theme().muted_foreground)
+                        .hover(move |style| style.bg(hover))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_explore_tab(tab, cx)))
+                .child(tab.label())
+                .when(count > 0, |pill| {
+                    pill.child(div().text_size(px(10.)).child(count.to_string()))
+                })
+        }));
+
+    let body = match app.explore.tab {
+        ExploreTab::References => references_body(app, &target, cx),
+        ExploreTab::Commentary => commentary_body(app, &target, cx),
+        ExploreTab::Footnotes => footnotes_body(&footnotes, cx),
+        ExploreTab::Original => original_body(app, &target, cx),
+    };
+
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(6.))
+                .px(px(14.))
+                .pt(px(10.))
+                .pb(px(4.))
+                .child(
+                    Icon::new(IconName::Waypoints)
+                        .size(px(13.))
+                        .text_color(cx.theme().accent),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().foreground)
+                        .child(reference),
+                ),
+        )
+        .child(tabs)
+        .child(
+            div()
+                .id("tile-study-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px(px(14.))
+                .py(px(12.))
+                .child(body),
+        )
+        .into_any_element()
+}
+
+/// Commentary on the selected verse as a tile.
+pub(crate) fn commentary_tile(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+    let Some(target) = app.explore.target.clone() else {
+        return tile_missing("Select a verse in the reader to see its commentary.", cx);
+    };
+    tile_scroll("tile-commentary-body", commentary_body(app, &target, cx))
+}
+
+/// Cross-references of the selected verse as a tile.
+pub(crate) fn references_tile(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+    let Some(target) = app.explore.target.clone() else {
+        return tile_missing("Select a verse in the reader to see cross-references.", cx);
+    };
+    tile_scroll("tile-references-body", references_body(app, &target, cx))
+}
+
+/// Footnotes on the selected verse in the open translation, as a tile.
+pub(crate) fn footnotes_tile(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> AnyElement {
+    let Some(target) = app.explore.target.clone() else {
+        return tile_missing("Select a verse in the reader to see its footnotes.", cx);
+    };
+    let footnotes = target_footnotes(app, &target);
+    tile_scroll("tile-footnotes-body", footnotes_body(&footnotes, cx))
 }
 
 fn message(text: impl Into<SharedString>, cx: &App) -> AnyElement {

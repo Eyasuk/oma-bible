@@ -8,6 +8,7 @@ mod marker;
 mod plans;
 mod reader;
 mod rtl;
+mod study_split;
 mod theme;
 mod tools;
 mod words;

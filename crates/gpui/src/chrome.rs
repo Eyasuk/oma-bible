@@ -14,6 +14,7 @@ use oma_bible_core::storage::DockPosition;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::app::OmaBibleApp;
+use crate::study_split::{TileDrag, TileDragPreview, TileKind};
 use crate::tools::Tool;
 
 /// Outer and inner radius of the wheel's ring; the inside is a hole.
@@ -39,10 +40,16 @@ pub fn render_dock(app: &OmaBibleApp, cx: &mut Context<OmaBibleApp>) -> Option<A
     let vertical = matches!(position, DockPosition::Left | DockPosition::Right);
     let border = cx.theme().border;
 
-    let mut items: Vec<AnyElement> = Vec::with_capacity(Tool::DOCK.len() + 1);
+    let mut tools: Vec<Tool> = Tool::DOCK.to_vec();
+    if app.settings.study_split {
+        tools.extend(Tool::TILE_DOCK);
+    }
+    let mut items: Vec<AnyElement> = Vec::with_capacity(tools.len() + 2);
     let mut divided = false;
-    for tool in Tool::DOCK {
-        if !divided && !tool.is_verse_action() {
+    for (index, tool) in tools.into_iter().enumerate() {
+        let new_section = (!divided && !tool.is_verse_action())
+            || (app.settings.study_split && index == Tool::DOCK.len());
+        if new_section {
             divided = true;
             let rule = div().bg(border);
             items.push(
@@ -92,7 +99,7 @@ fn dock_button(app: &OmaBibleApp, tool: Tool, cx: &mut Context<OmaBibleApp>) -> 
     let active = app.tool_active(tool);
     let hover_bg = cx.theme().selection;
     let hover_fg = cx.theme().foreground;
-    div()
+    let mut button = div()
         .id(SharedString::from(format!("dock-{}", tool.label())))
         .size(px(32.))
         .flex_shrink_0()
@@ -108,9 +115,22 @@ fn dock_button(app: &OmaBibleApp, tool: Tool, cx: &mut Context<OmaBibleApp>) -> 
         })
         .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
         .tooltip(move |window, cx| {
-            Tooltip::new(format!("{} · {}", tool.label(), tool.key())).build(window, cx)
+            let tip = if tool.key() == "drag" {
+                format!("{} · drag to tile or click", tool.label())
+            } else {
+                format!("{} · {}", tool.label(), tool.key())
+            };
+            Tooltip::new(tip).build(window, cx)
         })
-        .on_click(cx.listener(move |this, _, window, cx| this.run_tool(tool, window, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| this.run_tool(tool, window, cx)));
+    if let Some(kind) = TileKind::from_tool(tool) {
+        button = button.on_drag(TileDrag { kind, from: None }, move |drag, _, _, cx| {
+            cx.stop_propagation();
+            let kind = drag.kind;
+            cx.new(|_| TileDragPreview::new(kind))
+        });
+    }
+    button
         .child(Icon::new(tool.icon()).size(px(16.)))
         .into_any_element()
 }

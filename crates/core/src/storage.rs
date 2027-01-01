@@ -34,6 +34,13 @@ pub struct Settings {
     pub dock: DockPosition,
     /// Commentary shown in the study sheet, by API id.
     pub commentary: Option<String>,
+    /// Tile workspace: the reader, sidebar, interlinear, word study and
+    /// other study tools as resizable tiles beside one another.
+    pub study_split: bool,
+    /// Saved tile workspace, as columns of tile kinds (`[["sidebar"],
+    /// ["reader"], ["interlinear", "word_study"]]`). `None` uses the default
+    /// layout; `Some(vec![])` is a workspace with every tile closed.
+    pub tile_layout: Option<Vec<Vec<String>>>,
 }
 
 /// Where the desktop shortcut dock floats. The reader still owns the keyboard
@@ -94,6 +101,8 @@ impl Default for Settings {
             download_language: None,
             dock: DockPosition::default(),
             commentary: None,
+            study_split: false,
+            tile_layout: None,
         }
     }
 }
